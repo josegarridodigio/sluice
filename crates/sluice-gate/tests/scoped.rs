@@ -206,13 +206,17 @@ fn markers_written_by_0_2_still_hit() {
                 .and(predicate::str::contains("scope:").not()),
         );
     fs::create_dir_all(sb.markers_dir()).unwrap();
+    // `passed_at` must stay within the cache TTL (30 days by default), or
+    // the lookup discards the marker as expired: a fixed date made this test
+    // fail on every run from 2026-11-19 on.
+    let passed_at = humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string();
     let marker = serde_json::json!({
         "format": 1,
         "key": OLD_KEY,
         "tree": OLD_TREE,
         "gate": "old",
         "cmd": "echo run >> \"$SLUICE_TEST_COUNTER\"",
-        "passed_at": "2026-10-20T10:00:00Z",
+        "passed_at": passed_at,
         "duration_ms": 1234,
         "exit_code": 0,
         "job_id": "written-by-0.2",
