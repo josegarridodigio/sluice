@@ -23,6 +23,8 @@ Decision, evidence and alternatives:
   `sluice-gate/src/{exec,run}.rs`: end what they start through the unit. `run.rs` lost
   `kill_tree` and bounds the wait for the output with `DrainWatch`.
 - `clippy.toml` (new): `kill`, `killpg` and `pidfd_send_signal` are forbidden elsewhere.
+  It is in the `paths` of the repository's gates (`.sluice.toml`) since the change after
+  0.13.0: until then an edit of it alone kept the cached passes. Found by `sluice doctor`.
 - `executor.rs`: `Running::wait` ends jobs through the unit and bounds every wait after the
   leader ended (`DrainLimits`, `Running::drain`, `PUMP_FLUSH`); `Finished::leftover` and
   `leader_cpu_us`; `RunningHandle::signal` and `cut_output`; `ExecSpec::leaf`,
