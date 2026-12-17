@@ -3,6 +3,10 @@
 //! (`git_http_server.py`: `git http-backend` behind Python's `http.server`
 //! with basic auth). Every process is a child of the test, owned by a
 //! guard that kills exactly that pid on drop (also when the test panics).
+#![allow(
+    clippy::disallowed_methods,
+    reason = "signals only processes the test started"
+)]
 
 use std::fs;
 use std::io::{BufRead as _, BufReader};

@@ -905,3 +905,57 @@ cmd = "setsid sleep {held} & true"
         marked_sleeps(&held).is_empty()
     }));
 }
+
+/// Daemon and reaper die at once: the next daemon finds in the job's cgroup
+/// what neither the group nor the output leads to.
+#[test]
+fn a_restarted_daemon_ends_what_a_dead_one_left_in_a_jobs_cgroup() {
+    let marker = format!("{}.741", 60 + std::process::id() % 97);
+    let config = format!(
+        r#"
+[gates.orphan]
+cmd = "setsid sleep {marker} </dev/null >/dev/null 2>&1 & exec sleep 59.743"
+"#
+    );
+    let Some(stack) = Stack::new("orphan", &config, true) else {
+        return;
+    };
+    let daemon = stack.start_daemon();
+    let mut client = stack
+        .cmd(&["run", "orphan"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_for(Duration::from_secs(15), || {
+        marked_sleeps(&marker).len() == 1 && !job_leaves(&stack.layout()).is_empty()
+    }));
+    // Give the daemon a moment to record the start.
+    thread::sleep(Duration::from_secs(1));
+    let reaper = fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .find(|&p| cmdline_of(p).contains(&format!("daemon reaper --daemon {daemon} ")))
+        .expect("a reaper");
+    for pid in [reaper, daemon] {
+        let done = StdCommand::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(done.success());
+    }
+    let _ = client.wait();
+    assert_eq!(marked_sleeps(&marker).len(), 1, "nobody ended it yet");
+    stack.start_daemon();
+    assert!(
+        wait_for(Duration::from_secs(10), || marked_sleeps(&marker)
+            .is_empty()),
+        "{:?}\n{}",
+        marked_sleeps(&marker),
+        stack.daemon_log()
+    );
+    assert!(wait_for(Duration::from_secs(10), || {
+        job_leaves(&stack.layout()).is_empty()
+    }));
+}

@@ -1,6 +1,10 @@
 //! Chaos regressions found by the alpha harness (`scripts/alpha/s4_chaos.py`):
 //! a daemon killed by SIGKILL, unwritable logs and what `doctor` reports about
 //! damaged storage.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "signals only processes the test started"
+)]
 
 mod common;
 
@@ -452,4 +456,30 @@ fn doctor_fails_on_a_database_the_daemon_cannot_open() {
         "{database}"
     );
     assert_eq!(code, 1);
+}
+
+/// Issue #12: what a gate runs in a session of its own dies with the daemon
+/// too, although the gate's process group no longer holds it.
+#[test]
+fn a_sigkilled_daemon_takes_along_what_left_the_process_group() {
+    let sb = forking_gate("318.2");
+    fs::write(
+        sb.repo.join(".sluice.toml"),
+        "version = 1\n[gates.long]\ncmd = \"setsid -w sleep 318.21; true\"\n",
+    )
+    .unwrap();
+    let client = spawn_run(&sb, "long", None);
+    assert!(
+        wait_for(LIMIT, || live("sleep 318.21").len() == 2
+            && client.stderr().contains("sluice: long running (job")),
+        "{}",
+        client.stderr()
+    );
+    sigkill(daemon_pid(&sb));
+    assert!(
+        wait_for(LIMIT, || live("sleep 318.21").is_empty()),
+        "survived the daemon: {:?}",
+        live("sleep 318.21")
+    );
+    let _ = client.finish();
 }

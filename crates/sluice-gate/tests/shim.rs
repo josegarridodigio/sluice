@@ -4,6 +4,10 @@
 //! The "real" binaries are small `sh` scripts in a `bin` directory of the
 //! sandbox; every command goes through `sh -c 'exec <name> "$@"'` with a
 //! controlled `PATH`, as an agent's shell would run it.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "signals only processes the test started"
+)]
 
 mod common;
 

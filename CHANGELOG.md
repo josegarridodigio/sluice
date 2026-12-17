@@ -32,6 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   until they ended. CPU now comes from the job's cgroup, and ending a job ends everything in it. Without
   cgroups, the processes that hold the job's output are found and ended too. With
   `[containment] reclaim_escaped = false`, what moved out of the job is still left alone.
+- **The same holds when the daemon dies and where there is no daemon** (ADR-0031). The
+  companion process that ends the jobs of a dead daemon, and the next daemon, also end what
+  had left their process group but is in the job's cgroup or holds its output. So do the timeouts of the merge queue's push (a `pre-push`
+  hook that goes through pnpm 12), of its calls to `git` and the forge, and of `sluice run`
+  and `sluice exec` without a daemon; `sluice run` there no longer waits without limit for
+  the output either.
 - **The kill at the end of a job checks what it kills.** A process that started before the
   job, the daemon and its ancestors are never killed with a job's cgroup, whatever a wrong
   reading put there (the 2026-11-11 incident fixed in 0.12.1).

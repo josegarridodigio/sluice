@@ -37,7 +37,7 @@ measurement, adversarial safety) in two rounds.
 
 ## Decision
 
-1. **A job is a `JobUnit`** (`sluice-gate-daemon/src/unit.rs`): its cgroup leaf, its process
+1. **A job is a `JobUnit`** (`sluice-gate-core/src/unit.rs`): its cgroup leaf, its process
    group, and the processes that hold the write end of its output pipes. The last are what
    can keep a job from ending, and the only way to find a process that left the group where
    there is no cgroup. They are found by the pipe's inode in `/proc/<pid>/fd` (about 12 ms
@@ -75,6 +75,23 @@ measurement, adversarial safety) in two rounds.
    (`containment_schema` 6), a table of its own because a column in `gate_stats` would make
    released binaries refuse the file.
 
+7. **Every path ends jobs the same way.** `Ending` is one state machine, advanced a step at
+   a time: the daemon drives it from async code, everything else from a loop.
+   - The reaper gets each unit as a line (leader, start time, pipes, leaf) and ends what is
+     left of it when the daemon dies.
+   - A new daemon ends what is left of the jobs its predecessor was running, group and leaf,
+     after it has moved to its own cgroup. Not the leaves of jobs that had finished: with
+     `reclaim_escaped = false` those may hold processes the user keeps.
+   - The queue's push with its `pre-push` hook, the calls of `git` and of the forge tools
+     with a deadline, and `sluice run` and `sluice exec` without a daemon. The limits of
+     point 4 hold for `sluice run` without a daemon too; `sluice exec` hands its own output to
+     the command and has nothing to wait for.
+   - The login shell of ADR-0020 ends as a group only: rc files start agents on purpose.
+8. **A lint guards it.** `clippy.toml` forbids `kill`, `killpg` and `pidfd_send_signal`
+   outside `unit.rs`, and clippy is a gate. `Child::kill` of the standard library stays
+   allowed: it can only reach an uncollected child of the caller, but it ends that process
+   alone, so it is not a way to end a job. Tests that signal processes they started say so.
+
 The limits of point 4 are constants, not configuration: a new key is one-way for older
 binaries, and no measured job that passed comes near them.
 
@@ -86,7 +103,11 @@ binaries, and no measured job that passed comes near them.
   still passes, with a warning. The fix is a `wait` in the gate's command.
 - After a failure, output that other processes would still have written is lost.
 - Without a cgroup, CPU stays a lower bound, and a process that left the group, lost its
-  parent and released the output is neither seen nor ended (as before).
+  parent and released the output is neither seen nor ended (as before). One that still has
+  its parent is found through it when a job is ended.
+- A `git` or forge call that hits its deadline also ends an `ssh` connection master or a
+  credential helper it was still starting. One that had detached is only ended if it holds
+  the call's output.
 - With `reclaim_escaped = false`, a process outside the group and the leaf is not signalled;
   the job stops reading its output, says so and ends. What is in the leaf is ended on a
   timeout or a cancel with the switch off too: it never left the job.
@@ -113,8 +134,4 @@ binaries, and no measured job that passed comes near them.
 
 ## Not done yet
 
-- The reaper and the reconciliation after a daemon death still act on process groups.
-- The queue's push hook, the helpers of `git`, `forge` and `env`, and `sluice exec` without
-  a daemon still end a process group only.
-- A lint that forbids `kill` and `killpg` outside the unit, once those are converted.
 - Learned weights shared between the argument variants of one gate.

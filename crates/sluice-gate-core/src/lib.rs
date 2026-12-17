@@ -19,6 +19,7 @@
 //! - [`mode`]: `CI` / `SLUICE_CACHE` / `SLUICE_DISABLE` handling.
 //! - [`env`]: the neutral environment of the daemon.
 //! - [`dirs`]: state, runtime and socket paths, job ids.
+//! - [`unit`]: every process of a job or helper, and the only way to end one.
 //! - [`which`]: `PATH` resolution that skips Sluice's own shims.
 //! - [`heavy`]: the heavy-command list and package-manager equivalences.
 //! - [`pkgscripts`]: `package.json` scripts as heavy-command sources.
@@ -43,6 +44,7 @@ pub mod pkgscripts;
 pub mod scope;
 pub mod semaphore;
 pub mod tree;
+pub mod unit;
 pub mod which;
 
 pub use error::{Error, Result};

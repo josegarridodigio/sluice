@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::tree::TreeHash;
+use crate::unit::{self, JobUnit};
 
 /// A snapshot of an environment: variable name to value.
 pub type EnvMap = BTreeMap<String, String>;
@@ -101,8 +102,6 @@ pub fn run_output(args: &[&str], cwd: &Path, env: &EnvMap) -> Result<Output> {
 
 /// Grace period between SIGTERM and SIGKILL when a deadline expires.
 pub(crate) const DEADLINE_GRACE: Duration = Duration::from_secs(2);
-/// Polling period while waiting for a process with a deadline.
-pub(crate) const DEADLINE_POLL: Duration = Duration::from_millis(20);
 
 /// Reads a pipe to the end on a helper thread; the result arrives on the
 /// returned channel (never, when a stray grandchild keeps the pipe open).
@@ -116,20 +115,10 @@ pub(crate) fn drain(mut pipe: impl std::io::Read + Send + 'static) -> mpsc::Rece
     rx
 }
 
-/// Sends `signal` to the process group `pgid` (best effort).
-pub(crate) fn signal_group(pgid: u32, signal: nix::sys::signal::Signal) {
-    if let Ok(raw) = i32::try_from(pgid)
-        && raw > 1
-    {
-        let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(raw), signal);
-    }
-}
-
 /// Like [`run_output`], for git calls that may hang on the network (the
-/// merge queue's `fetch` and `ls-remote`): git runs in its own process group
-/// and, when it has not exited after `timeout`, the whole group (git, its
-/// transport helper, ssh, ...) gets SIGTERM, then SIGKILL after 2 s, and is
-/// reaped.
+/// merge queue's `fetch` and `ls-remote`): when git has not exited after
+/// `timeout`, it and everything it started (its transport helper, ssh, ...)
+/// gets SIGTERM, then SIGKILL after 2 s ([`crate::unit`]).
 ///
 /// # Errors
 ///
@@ -145,27 +134,13 @@ pub fn run_output_deadline(
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    let spawned_at = unit::boot_ticks();
     let mut child = cmd.spawn().map_err(Error::GitMissing)?;
+    let job = JobUnit::of_child(&child, spawned_at, false, true);
     let out_rx = child.stdout.take().map(drain);
     let err_rx = child.stderr.take().map(drain);
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(DEADLINE_POLL),
-            Ok(None) | Err(_) => break None,
-        }
-    };
-    let Some(status) = status else {
-        let pgid = child.id();
-        signal_group(pgid, nix::sys::signal::Signal::SIGTERM);
-        let grace = Instant::now() + DEADLINE_GRACE;
-        while Instant::now() < grace && matches!(child.try_wait(), Ok(None)) {
-            std::thread::sleep(DEADLINE_POLL);
-        }
-        // Whatever is left of the group (helpers that ignored SIGTERM).
-        signal_group(pgid, nix::sys::signal::Signal::SIGKILL);
-        let _ = child.wait();
+    let Some(status) = unit::wait_deadline(&mut child, &job, deadline, DEADLINE_GRACE) else {
         return Err(Error::GitTimeout {
             args: args.iter().map(|a| (*a).to_owned()).collect(),
             timeout,
@@ -552,6 +527,10 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "probes processes the tests started"
+)]
 mod tests {
     use super::test_support::{base_env, git, init_repo};
     use super::*;
@@ -660,13 +639,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         init_repo(&root);
-        // The transport helper (`ssh` replaced by a shell that sleeps) runs in
-        // git's process group; the deadline must kill both.
+        // The transport helper (`ssh` replaced by a shell that sleeps): the
+        // deadline must end it with git.
         let pid_file = root.join("helper.pid");
         let mut env = base_env();
         env.insert(
             "GIT_SSH_COMMAND".into(),
-            format!("echo $$ > '{}'; sleep 600 #", pid_file.display()),
+            // In a session of its own: killing git's group misses it.
+            format!(
+                "setsid -w sh -c 'echo $$ > {}; exec sleep 600' #",
+                pid_file.display()
+            ),
         );
         let started = Instant::now();
         let err = run_output_deadline(

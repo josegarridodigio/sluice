@@ -4,12 +4,14 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use tokio::io::AsyncReadExt;
 
 use crate::git::Git;
+use sluice_gate_daemon::unit::{self, JobUnit, UnitSpec};
 
 /// How a push ended, as far as Git's output tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,6 +320,8 @@ pub struct PushProcess {
     pub pid: u32,
     /// Start ticks (`executor::proc_start_ticks`).
     pub start_ticks: Option<u64>,
+    /// `git`, the hook and whatever the hook started.
+    unit: Arc<JobUnit>,
     out: tokio::task::JoinHandle<String>,
     err: tokio::task::JoinHandle<String>,
 }
@@ -353,11 +357,26 @@ pub fn spawn(
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(false);
+    let spawned_at = unit::boot_ticks();
     let mut child = cmd.spawn().context("spawning git push")?;
     let pid = child
         .id()
         .context("git push exited before it could be tracked")?;
     let start_ticks = sluice_gate_daemon::executor::proc_start_ticks(pid);
+    let pipes = child
+        .stdout
+        .as_ref()
+        .and_then(unit::pipe_inode)
+        .into_iter()
+        .chain(child.stderr.as_ref().and_then(unit::pipe_inode));
+    let unit = Arc::new(JobUnit::new(&UnitSpec {
+        leader: pid,
+        leader_ticks: start_ticks,
+        spawned_at,
+        pipes: pipes.collect(),
+        end_escaped: true,
+        ..UnitSpec::default()
+    }));
     let mut so = child.stdout.take().context("push stdout")?;
     let mut se = child.stderr.take().context("push stderr")?;
     let out = tokio::spawn(async move {
@@ -374,13 +393,14 @@ pub fn spawn(
         child,
         pid,
         start_ticks,
+        unit,
         out,
         err,
     })
 }
 
 impl PushProcess {
-    /// Waits up to `timeout`; on expiry terminates the process group
+    /// Waits up to `timeout`; on expiry ends the push and all it started
     /// (SIGTERM, SIGKILL after 2 s) and reaps the process.
     pub async fn wait(mut self, timeout: Duration) -> PushEnd {
         let status = tokio::time::timeout(timeout, self.child.wait()).await;
@@ -409,12 +429,14 @@ impl PushProcess {
                 stderr: format!("cannot wait for git push: {e}"),
             },
             Err(_) => {
-                let pgid = i32::try_from(self.pid).unwrap_or(i32::MAX);
-                sluice_gate_daemon::executor::terminate_group(pgid, Duration::from_secs(2)).await;
-                let _ = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
-                // The pipes close when the group dies: a short bounded wait
-                // keeps what the hook printed (a process that escaped the
-                // group and holds a pipe open only costs this wait).
+                // The hook may run its scripts in groups of their own (pnpm
+                // 12): the whole unit ends, not only git's group. The leader
+                // is collected meanwhile, or its group would look alive.
+                let reap = tokio::time::timeout(Duration::from_secs(5), self.child.wait());
+                let ((), _) =
+                    tokio::join!(unit::terminate(&self.unit, Duration::from_secs(2)), reap);
+                // The pipes close when the unit ends: a short bounded wait
+                // keeps what the hook printed.
                 let drain = Duration::from_secs(2);
                 let stdout = drained(&mut self.out, drain).await;
                 let stderr = drained(&mut self.err, drain).await;
@@ -738,5 +760,37 @@ mod tests {
         // The phrase without a hook refusal is not a rejection of this kind.
         let v = rejected_with("permission denied", "remote: protected branch docs\n");
         assert!(matches!(v, PushVerdict::Rejected(_)), "{v:?}");
+    }
+
+    /// A `pre-push` hook that runs its scripts in a session or group of their
+    /// own (pnpm 12) ends with the push that timed out.
+    #[tokio::test]
+    async fn a_push_that_times_out_takes_what_left_its_group_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(&sluice_gate_core::config::process_env());
+        let script = "echo from the hook; setsid -w sh -c 'echo $$ > hook.pid; exec sleep 317.25'";
+        let args = ["-c".to_owned(), script.to_owned()];
+        let push = spawn(Some(Path::new("/bin/sh")), &git, dir.path(), &args).unwrap();
+        let start = std::time::Instant::now();
+        let end = push.wait(Duration::from_secs(1)).await;
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            start.elapsed()
+        );
+        let PushEnd::TimedOut { stdout, .. } = end else {
+            panic!("{end:?}");
+        };
+        assert_eq!(stdout, "from the hook\n", "what it printed is kept");
+        let pid = std::fs::read_to_string(dir.path().join("hook.pid")).unwrap();
+        let pid: u32 = pid.trim().parse().unwrap();
+        let proc_root = Path::new("/proc");
+        for _ in 0..100 {
+            if sluice_gate_core::unit::read_proc(proc_root, pid).is_none_or(|p| p.zombie) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the hook's process {pid} survived the push");
     }
 }

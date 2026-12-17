@@ -675,3 +675,37 @@ fn a_tree_that_cannot_be_hashed_says_so_on_stderr_without_verbose() {
     }
     assert_eq!(sb.marker_count(), 0);
 }
+
+/// Issue #12 without a daemon: neither a timeout nor the end of the command
+/// waits for what left the group and holds the output.
+#[test]
+fn an_in_process_run_does_not_wait_for_what_its_command_left_behind() {
+    let sb = Sandbox::new(
+        r#"
+[gates.hold]
+cmd = "setsid -w sleep 45.25"
+timeout = "1s"
+
+[gates.leave]
+cmd = "setsid sleep 45.5 & exit 3"
+"#,
+    );
+    let run = |gate: &str| {
+        let start = Instant::now();
+        let out = sb
+            .sluice()
+            .env("SLUICE_SOCKET", "/dev/null/impossible")
+            .args(["run", gate])
+            .output()
+            .unwrap();
+        (out, start.elapsed().as_secs())
+    };
+    let (out, secs) = run("hold");
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(secs < 10, "{secs} s");
+    let (out, secs) = run("leave");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && secs < 15, "{secs} s: {out:?}");
+    assert!(err.contains("warning: leave: sleep (pid "), "{err}");
+    assert!(err.contains("had already failed"), "{err}");
+}

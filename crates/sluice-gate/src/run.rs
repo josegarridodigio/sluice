@@ -24,17 +24,15 @@
 //! set) a miss runs in-process right away, unqueued (decision `nested`): the
 //! parent job already holds the budget.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
 use sha2::{Digest, Sha256};
 use sluice_gate_core::agent::{self, Caller};
 use sluice_gate_core::config::HookPolicy;
@@ -46,6 +44,7 @@ use sluice_gate_core::lookup::{self, Lookup as CacheState, Resolved, RunMaterial
 use sluice_gate_core::marker::{Lookup, Marker, MissRecord};
 use sluice_gate_core::mode::{CacheMode, cache_mode};
 use sluice_gate_core::tree::{self, SnapshotFull, TreeHash};
+use sluice_gate_core::unit::{self, JobUnit};
 use sluice_gate_core::{CACHE_FORMAT_VERSION, JOB_ENV_VAR, SLUICE_VERSION};
 use sluice_gate_proto::{
     self as proto, FEATURE_QUEUE_ONLY, GateSpec, Outcome, OutcomeStatus, RepoInfo, RunRequest,
@@ -55,6 +54,7 @@ use sluice_gate_proto::{
 use crate::clientlog;
 use crate::dirs;
 use crate::hookentry::gates;
+use sluice_gate_daemon::executor::{self, Cut, DrainLimits, DrainWatch};
 use sluice_gate_proto::client::{self, ClientError};
 
 /// Exit code when `agent_hook_policy = "fail-fast"` refuses to run.
@@ -1095,6 +1095,7 @@ fn spawn_and_wait(ctx: &Context, args: &RunArgs) -> Result<Execution, String> {
         );
     }
 
+    let spawned_at = unit::boot_ticks();
     let mut child = gate_command(ctx, &args.extra, &job_id)?
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1102,28 +1103,14 @@ fn spawn_and_wait(ctx: &Context, args: &RunArgs) -> Result<Execution, String> {
         .spawn()
         .map_err(|e| format!("cannot start the gate: {e}"))?;
     let started = Instant::now();
-    let pid = Pid::from_raw(i32::try_from(child.id()).unwrap_or(0));
+    // It shares our process group, so that Ctrl-C from a terminal reaches it.
+    let job = JobUnit::of_child(&child, spawned_at, true, true);
 
-    let readers = [
-        child
-            .stdout
-            .take()
-            .map(|s| Box::new(s) as Box<dyn Read + Send>),
-        child
-            .stderr
-            .take()
-            .map(|s| Box::new(s) as Box<dyn Read + Send>),
-    ];
-    let pumps: Vec<_> = readers
-        .into_iter()
-        .flatten()
-        .map(|mut reader| {
-            let log = Arc::clone(&log);
-            let verbose = args.verbose;
-            thread::spawn(move || pump(&mut *reader, &log, verbose))
-        })
-        .collect();
+    let output = Arc::new(Output::default());
+    let pumps = start_pumps(&mut child, &log, &output, args.verbose);
 
+    let timeout = (!ctx.gate.timeout.is_zero()).then_some(ctx.gate.timeout);
+    let deadline = timeout.and_then(|t| started.checked_add(t));
     let mut timed_out = false;
     let status = loop {
         if let Some(status) = child
@@ -1132,29 +1119,32 @@ fn spawn_and_wait(ctx: &Context, args: &RunArgs) -> Result<Execution, String> {
         {
             break status;
         }
-        if !ctx.gate.timeout.is_zero() && started.elapsed() > ctx.gate.timeout {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             timed_out = true;
-            kill_tree(pid, Signal::SIGTERM);
-            let grace = Instant::now();
-            let status = loop {
-                if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
-                    break s;
-                }
-                if grace.elapsed() > KILL_GRACE {
-                    kill_tree(pid, Signal::SIGKILL);
-                    break child.wait().map_err(|e| e.to_string())?;
-                }
-                thread::sleep(Duration::from_millis(20));
-            };
-            break status;
+            job.end_blocking(KILL_GRACE, true, || {
+                let _ = child.try_wait();
+            });
+            break child.wait().map_err(|e| e.to_string())?;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(unit::POLL);
     };
-    for pump in pumps {
-        let _ = pump.join();
-    }
     let duration = started.elapsed();
+    let failed = !status.success();
+    let left = settle(
+        &job,
+        &output,
+        &pumps,
+        (!timed_out).then_some((failed, deadline)),
+    );
+    if let Some(text) = &left {
+        eprintln!("sluice: warning: {}: {text}", ctx.gate_name);
+    }
     if let Ok(mut l) = log.lock() {
+        // A reader that is still blocked writes nothing after the footer.
+        output.closed.store(true, Ordering::Release);
+        if let Some(text) = &left {
+            let _ = writeln!(l, "\n# sluice: {text}");
+        }
         let _ = writeln!(
             l,
             "\n# exit: {} after {:.1}s{}",
@@ -1180,55 +1170,107 @@ fn spawn_and_wait(ctx: &Context, args: &RunArgs) -> Result<Execution, String> {
     })
 }
 
-/// Sends `signal` to `root` and every descendant found in `/proc`.
-///
-/// The gate shares our process group so that Ctrl-C from a terminal reaches
-/// it; on timeout the whole tree must die, or an orphaned grandchild would
-/// keep the output pipes open. Linux only (reads `/proc/<pid>/stat`).
-fn kill_tree(root: Pid, signal: Signal) {
-    let mut children: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
-    if let Ok(entries) = fs::read_dir("/proc") {
-        for entry in entries.filter_map(Result::ok) {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-                continue;
-            };
-            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            // "<pid> (<comm>) <state> <ppid> ..."; comm may contain spaces and parentheses.
-            let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
-                continue;
-            };
-            if let Some(ppid) = rest
-                .split_whitespace()
-                .nth(1)
-                .and_then(|p| p.parse::<i32>().ok())
-            {
-                children.entry(ppid).or_default().push(pid);
+/// Starts a reader for each output of the gate.
+fn start_pumps(
+    child: &mut std::process::Child,
+    log: &Arc<Mutex<JobLog>>,
+    output: &Arc<Output>,
+    verbose: bool,
+) -> Vec<thread::JoinHandle<()>> {
+    let out = child
+        .stdout
+        .take()
+        .map(|s| Box::new(s) as Box<dyn Read + Send>);
+    let err = child
+        .stderr
+        .take()
+        .map(|s| Box::new(s) as Box<dyn Read + Send>);
+    out.into_iter()
+        .chain(err)
+        .map(|mut reader| {
+            let (log, output) = (Arc::clone(log), Arc::clone(output));
+            thread::spawn(move || pump(&mut *reader, &log, &output, verbose))
+        })
+        .collect()
+}
+
+/// What the readers of a gate's output share with the run.
+#[derive(Default)]
+struct Output {
+    /// Bytes read so far.
+    bytes: AtomicU64,
+    /// The run is over: what comes later is dropped.
+    closed: AtomicBool,
+}
+
+/// Waits for the readers once the command has ended. `by_itself` is whether
+/// it failed and its deadline; `None` after a timeout, when everything was
+/// ended already. Returns what [`drain`] had to stop.
+fn settle(
+    job: &JobUnit,
+    output: &Output,
+    pumps: &[thread::JoinHandle<()>],
+    by_itself: Option<(bool, Option<Instant>)>,
+) -> Option<String> {
+    let finished = || pumps.iter().all(thread::JoinHandle::is_finished);
+    let left =
+        by_itself.and_then(|(failed, deadline)| drain(job, output, failed, deadline, finished));
+    let flush = Instant::now() + executor::PUMP_FLUSH;
+    while !finished() && Instant::now() < flush {
+        thread::sleep(unit::POLL);
+    }
+    left
+}
+
+/// Waits for the output of a gate whose command has ended, as long as the
+/// daemon would ([`DrainWatch`]), then ends what still holds it. Returns what
+/// to tell about it, if anything.
+fn drain(
+    job: &JobUnit,
+    output: &Output,
+    failed: bool,
+    deadline: Option<Instant>,
+    finished: impl Fn() -> bool,
+) -> Option<String> {
+    let limits = DrainLimits::default();
+    let start = Instant::now();
+    let mut watch = DrainWatch::new(limits, failed, output.bytes.load(Ordering::Relaxed));
+    let mut next = start + limits.poll;
+    let cut = loop {
+        if finished() {
+            return None;
+        }
+        let now = Instant::now();
+        if deadline.is_some_and(|d| now >= d) {
+            break Cut::Deadline;
+        }
+        if now >= next {
+            let readings = sluice_gate_daemon::unit::readings(job);
+            if let Some(cut) = watch.observe(readings, output.bytes.load(Ordering::Relaxed)) {
+                break cut;
             }
+            next = now + limits.poll;
         }
-    }
-    let mut order = vec![root.as_raw()];
-    let mut i = 0;
-    while i < order.len() {
-        if let Some(kids) = children.get(&order[i]) {
-            order.extend(kids);
-        }
-        i += 1;
-    }
-    for pid in order.into_iter().rev() {
-        let _ = kill(Pid::from_raw(pid), signal);
-    }
+        thread::sleep(unit::POLL);
+    };
+    let waited = start.elapsed();
+    let who = job.describe_holders();
+    job.end_blocking(executor::RELEASE_GRACE, false, || {});
+    executor::leftover_text(&cut, &who, failed, waited)
 }
 
 /// Copies a child stream into the log (and stderr when verbose).
-fn pump(reader: &mut dyn Read, log: &Mutex<JobLog>, verbose: bool) {
+fn pump(reader: &mut dyn Read, log: &Mutex<JobLog>, output: &Output, verbose: bool) {
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                output.bytes.fetch_add(n as u64, Ordering::Relaxed);
                 if let Ok(mut l) = log.lock() {
+                    if output.closed.load(Ordering::Acquire) {
+                        break;
+                    }
                     let _ = l.write_all(&buf[..n]);
                 }
                 if verbose {

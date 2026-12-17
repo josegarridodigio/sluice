@@ -18,6 +18,10 @@
 //! CLI output for the private keys and passwords.
 //!
 //! Evidence: `kb/sluice/changes/queue-transports.md`.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "signals only processes the test started"
+)]
 
 #[path = "../common/mod.rs"]
 mod common;

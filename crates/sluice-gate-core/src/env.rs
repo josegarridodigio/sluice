@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::config::{AgentDetectionConfig, EnvMap};
-use crate::git::{DEADLINE_GRACE, DEADLINE_POLL, signal_group};
+use crate::git::DEADLINE_GRACE;
+use crate::unit::{self, JobUnit};
 use crate::which;
 
 /// Variables removed by exact name, besides the prefixes below and the
@@ -341,28 +342,16 @@ pub fn login_env(base: &EnvMap, shell: &Path, deadline: Duration) -> Result<EnvM
             cmd.env(key, v);
         }
     }
+    let spawned_at = unit::boot_ticks();
     let mut child = spawn_retrying_busy(&mut cmd).map_err(|source| LoginEnvError::Spawn {
         shell: name.clone(),
         source,
     })?;
+    // Only its group: the user's rc files may start an agent on purpose.
+    let job = JobUnit::of_child(&child, spawned_at, false, false);
     let out = child.stdout.take().map(collect);
     let limit = Instant::now() + deadline;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < limit => std::thread::sleep(DEADLINE_POLL),
-            Ok(None) | Err(_) => break None,
-        }
-    };
-    let Some(status) = status else {
-        let pgid = child.id();
-        signal_group(pgid, nix::sys::signal::Signal::SIGTERM);
-        let grace = Instant::now() + DEADLINE_GRACE;
-        while Instant::now() < grace && matches!(child.try_wait(), Ok(None)) {
-            std::thread::sleep(DEADLINE_POLL);
-        }
-        signal_group(pgid, nix::sys::signal::Signal::SIGKILL);
-        let _ = child.wait();
+    let Some(status) = unit::wait_deadline(&mut child, &job, limit, DEADLINE_GRACE) else {
         return Err(LoginEnvError::Timeout {
             shell: name,
             timeout: deadline,
@@ -433,6 +422,10 @@ pub fn login_tool_env(
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "probes processes the tests started"
+)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;

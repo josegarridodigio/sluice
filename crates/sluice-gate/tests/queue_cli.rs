@@ -1,5 +1,9 @@
 //! `sluice queue ...`: client-side checks, the not-supported path against a
 //! real daemon, and the request/reply flows against a scripted fake daemon.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "signals only processes the test started"
+)]
 
 mod common;
 

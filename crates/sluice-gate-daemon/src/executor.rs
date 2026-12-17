@@ -12,22 +12,21 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{os::fd::AsFd, pin::Pin};
 
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
+use nix::sys::signal::Signal;
 use sluice_gate_core::logfile::{self, JobLog};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::stall::{self, Sample};
-use crate::unit::{self, Holders, JobUnit};
+use crate::stall::{self, Readings, Sample};
+use crate::unit::{self, Holders, JobUnit, UnitSpec};
 use crate::{Error, Result};
 
 /// Grace period between SIGTERM and SIGKILL on timeout and cancel.
@@ -61,17 +60,14 @@ impl Default for DrainLimits {
 
 /// Grace between SIGTERM and SIGKILL for what a command that has ended left
 /// behind.
-const RELEASE_GRACE: Duration = Duration::from_secs(2);
+pub const RELEASE_GRACE: Duration = Duration::from_secs(2);
 
 /// How long the output already written gets to be copied once nothing of
 /// the job should hold the pipes any more.
-const PUMP_FLUSH: Duration = Duration::from_secs(2);
+pub const PUMP_FLUSH: Duration = Duration::from_secs(2);
 
 /// Size of the chunks read from the child's pipes.
 const CHUNK: usize = 8 * 1024;
-
-/// Polling interval while waiting for a process group to disappear.
-const POLL: Duration = Duration::from_millis(20);
 
 /// Framed output spool of `sluice exec` jobs.
 ///
@@ -312,6 +308,12 @@ impl RunningHandle {
         self.cancel.notify_one();
     }
 
+    /// The processes of the job.
+    #[must_use]
+    pub fn unit(&self) -> &JobUnit {
+        &self.unit
+    }
+
     /// Sends `signal` to the job's process group.
     pub fn signal(&self, signal: Signal) {
         self.unit.signal_group(signal);
@@ -351,10 +353,70 @@ pub struct Running {
     drain: DrainLimits,
 }
 
+/// Decides how long a job whose leader has ended waits for its output.
+#[derive(Debug)]
+pub struct DrainWatch {
+    limits: DrainLimits,
+    failed: bool,
+    start: Instant,
+    active_at: Instant,
+    last: Option<Sample>,
+    bytes: u64,
+}
+
+impl DrainWatch {
+    /// Starts when the leader has just ended, with `bytes` of output so far.
+    #[must_use]
+    pub fn new(limits: DrainLimits, failed: bool, bytes: u64) -> Self {
+        let now = Instant::now();
+        Self {
+            limits,
+            failed,
+            start: now,
+            active_at: now,
+            last: None,
+            bytes,
+        }
+    }
+
+    /// Adds a reading, one every [`DrainLimits::poll`]; `Some` when the wait
+    /// is over.
+    pub fn observe(&mut self, readings: Option<Readings>, bytes: u64) -> Option<Cut> {
+        let sample = readings.map(|readings| Sample {
+            at: stall::mono_ms(),
+            readings,
+            log_bytes: bytes,
+        });
+        let moved = match (&self.last, &sample) {
+            (Some(prev), Some(cur)) => !stall::moved(prev, cur).is_empty(),
+            _ => false,
+        };
+        if moved || bytes > self.bytes {
+            self.active_at = Instant::now();
+        }
+        self.bytes = bytes;
+        self.last = sample;
+        let quiet = self.active_at.elapsed();
+        let most = if self.failed {
+            self.limits.failed
+        } else {
+            self.limits.working
+        };
+        let over = self.start.elapsed() >= most || (!self.failed && quiet >= self.limits.quiet);
+        over.then(|| Cut::Limit {
+            working: self.active_at > self.start && quiet < self.limits.poll * 2,
+        })
+    }
+}
+
 /// Why a job stopped waiting for its output.
-enum Cut {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
     /// A [`DrainLimits`] ran out; whether what is left was still working.
-    Limit { working: bool },
+    Limit {
+        /// It was.
+        working: bool,
+    },
     /// The job's own timeout.
     Deadline,
     /// Cancelled, or cut by a signal from the user.
@@ -391,17 +453,9 @@ impl Running {
         failed: bool,
         deadline: tokio::time::Instant,
     ) -> Option<Cut> {
-        let limits = self.drain;
-        let start = Instant::now();
-        let most = if failed {
-            limits.failed
-        } else {
-            limits.working
-        };
-        let mut active_at = start;
-        let mut last: Option<Sample> = None;
-        let mut bytes = self.handle.log_bytes();
-        let mut tick = tokio::time::interval_at((start + limits.poll).into(), limits.poll);
+        let poll = self.drain.poll;
+        let mut watch = DrainWatch::new(self.drain, failed, self.handle.log_bytes());
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -412,25 +466,12 @@ impl Running {
                 () = tokio::time::sleep_until(deadline) => return Some(Cut::Deadline),
                 _ = tick.tick() => {}
             }
-            let sample = self.handle.unit.readings().await.map(|readings| Sample {
-                at: stall::mono_ms(),
-                readings,
-                log_bytes: self.handle.log_bytes(),
-            });
-            let written = self.handle.log_bytes();
-            let moved = match (&last, &sample) {
-                (Some(prev), Some(cur)) => !stall::moved(prev, cur).is_empty(),
-                _ => false,
-            };
-            if moved || written > bytes {
-                active_at = Instant::now();
-            }
-            bytes = written;
-            last = sample;
-            let quiet = active_at.elapsed();
-            if start.elapsed() >= most || (!failed && quiet >= limits.quiet) {
-                let working = active_at > start && quiet < limits.poll * 2;
-                return Some(Cut::Limit { working });
+            let unit = Arc::clone(&self.handle.unit);
+            let readings = unit::blocking(move || unit::readings(&unit))
+                .await
+                .flatten();
+            if let Some(cut) = watch.observe(readings, self.handle.log_bytes()) {
+                return Some(cut);
             }
         }
     }
@@ -462,10 +503,12 @@ impl Running {
             () = tokio::time::sleep_until(deadline) => (None, Some(ExecStatus::Timeout)),
             () = cancel.notified() => (None, Some(ExecStatus::Killed)),
         };
-        let leader_cpu_us = self.handle.unit.cpu_us();
+        let leader_cpu_us = unit::cpu_us(&self.handle.unit);
         let exit = if forced.is_some() {
-            let ((), status) =
-                tokio::join!(self.handle.unit.terminate(KILL_GRACE), self.child.wait());
+            let ((), status) = tokio::join!(
+                unit::terminate(&self.handle.unit, KILL_GRACE),
+                self.child.wait()
+            );
             status.ok()
         } else {
             exit
@@ -486,7 +529,7 @@ impl Running {
                 Some(cut) => {
                     let waited = self.started.elapsed().saturating_sub(duration);
                     // Told to end first: it may have something to clean up.
-                    let who = self.handle.unit.release_output(RELEASE_GRACE).await;
+                    let who = unit::release_output(&self.handle.unit, RELEASE_GRACE).await;
                     leftover = leftover_text(&cut, &who, failed, waited);
                     false
                 }
@@ -543,7 +586,8 @@ impl Running {
 
 /// What to tell about processes that were stopped because they held the
 /// output; `None` when the user asked for it.
-fn leftover_text(cut: &Cut, who: &Holders, failed: bool, waited: Duration) -> Option<String> {
+#[must_use]
+pub fn leftover_text(cut: &Cut, who: &Holders, failed: bool, waited: Duration) -> Option<String> {
     if who.ended.is_empty() {
         let who = if who.left.is_empty() {
             "a process outside the job's reach".to_owned()
@@ -668,14 +712,7 @@ pub async fn spawn(spec: ExecSpec) -> Result<Running> {
     let group = i32::try_from(pid).unwrap_or(i32::MAX);
     let proc_start_ticks = proc_start_ticks(pid);
 
-    let unit = Arc::new(JobUnit::new(
-        pid,
-        proc_start_ticks,
-        spawned_at,
-        spec.leaf.as_deref(),
-        &pipe_inodes(&child),
-        spec.end_escaped,
-    ));
+    let unit = Arc::new(unit_of(&child, pid, proc_start_ticks, spawned_at, &spec));
 
     let framed = |stream: u8| (spec.sink == Sink::Spool).then_some(stream);
     let mut pumps = Vec::with_capacity(2);
@@ -723,17 +760,25 @@ pub async fn spawn(spec: ExecSpec) -> Result<Running> {
     })
 }
 
-/// The inodes of the child's output pipes: both ends of a pipe share one.
-fn pipe_inodes(child: &Child) -> Vec<u64> {
-    [
-        child.stdout.as_ref().map(AsFd::as_fd),
-        child.stderr.as_ref().map(AsFd::as_fd),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|fd| nix::sys::stat::fstat(fd).ok())
-    .map(|s| s.st_ino)
-    .collect()
+/// The unit of the job `child` leads (its pipes not taken yet).
+fn unit_of(
+    child: &Child,
+    leader: u32,
+    leader_ticks: Option<u64>,
+    spawned_at: Option<u64>,
+    spec: &ExecSpec,
+) -> JobUnit {
+    let out = child.stdout.as_ref().and_then(unit::pipe_inode);
+    let err = child.stderr.as_ref().and_then(unit::pipe_inode);
+    JobUnit::new(&UnitSpec {
+        leader,
+        leader_ticks,
+        spawned_at,
+        shares_group: false,
+        leaf: spec.leaf.as_deref(),
+        pipes: out.into_iter().chain(err).collect(),
+        end_escaped: spec.end_escaped,
+    })
 }
 
 /// Absolute paths of the priority wrappers, resolved once per process.
@@ -920,98 +965,6 @@ async fn pump<R: AsyncRead + Unpin>(
     }
 }
 
-/// Sends `signal` to the whole process group `pgid`. Errors (typically
-/// `ESRCH`, the group is gone) are ignored.
-pub fn kill_group(pgid: i32, signal: Signal) {
-    if pgid > 1 {
-        let _ = killpg(Pid::from_raw(pgid), signal);
-    }
-}
-
-/// True while at least one process (zombies included) belongs to `pgid`.
-fn group_alive(pgid: i32) -> bool {
-    pgid > 1 && killpg(Pid::from_raw(pgid), None).is_ok()
-}
-
-/// Sends SIGTERM to the group, then SIGKILL after `grace` unless the group
-/// is gone sooner. Used on timeout, cancel and orphan reconciliation.
-pub async fn terminate_group(pgid: i32, grace: Duration) {
-    if !group_alive(pgid) {
-        return;
-    }
-    kill_group(pgid, Signal::SIGTERM);
-    let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
-        if !group_alive(pgid) {
-            return;
-        }
-        tokio::time::sleep(POLL).await;
-    }
-    kill_group(pgid, Signal::SIGKILL);
-}
-
-/// True when the process group `pgid`, whose leader was recorded with start
-/// ticks `leader_ticks`, still holds processes of that run, so it may be
-/// killed: the leader itself is alive and [`process_matches`], or the leader
-/// is gone but members of the group remain (the kernel never hands out a pid
-/// number while it still names a live process group, so they can only be
-/// the run's descendants). A leader pid that now belongs to another process
-/// (pid reuse) is never matched. Used by the reaper and by the start-up
-/// reconciliation.
-pub fn group_is_ours(pgid: i32, leader_ticks: Option<u64>) -> bool {
-    let Ok(leader) = u32::try_from(pgid) else {
-        return false;
-    };
-    if pgid <= 1 || leader_ticks.is_none() {
-        return false;
-    }
-    match proc_start_ticks(leader) {
-        Some(ticks) => Some(ticks) == leader_ticks,
-        None => group_alive(pgid),
-    }
-}
-
-/// Sends SIGTERM to every group, then SIGKILL after `grace` to those still
-/// alive; blocking (the reaper process has no runtime).
-pub fn terminate_groups_blocking(pgids: &[i32], grace: Duration) {
-    let deadline = Instant::now() + grace;
-    terminate_groups_with(
-        pgids,
-        group_alive,
-        kill_group,
-        || Instant::now() < deadline,
-        || std::thread::sleep(POLL),
-    );
-}
-
-/// The sequence of [`terminate_groups_blocking`] over injected operations:
-/// SIGTERM to every group, then, while `waiting()` holds, drop each group
-/// the first time it is seen empty, and finally SIGKILL the groups never
-/// seen empty. A group seen empty is never signalled again: its id may
-/// already belong to an unrelated new group.
-pub fn terminate_groups_with(
-    pgids: &[i32],
-    mut alive: impl FnMut(i32) -> bool,
-    mut kill: impl FnMut(i32, Signal),
-    mut waiting: impl FnMut() -> bool,
-    mut pause: impl FnMut(),
-) {
-    for &pgid in pgids {
-        kill(pgid, Signal::SIGTERM);
-    }
-    let mut left: Vec<i32> = pgids.to_vec();
-    loop {
-        left.retain(|&p| alive(p));
-        if left.is_empty() || !waiting() {
-            break;
-        }
-        pause();
-    }
-    for pgid in left {
-        kill(pgid, Signal::SIGKILL);
-    }
-}
-
 /// True when `/proc/<pid>` exists and its start ticks equal `expected`
 /// (guard against pid reuse); false otherwise, including when `expected`
 /// is `None`.
@@ -1057,45 +1010,12 @@ pub fn tail_lines(path: &Path, n: usize) -> Vec<String> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "ends processes the tests started"
+)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_group_seen_empty_is_never_signalled_again() {
-        use std::cell::RefCell;
-        // Group 10 is empty at the first check and "alive" again later (its
-        // id reused); group 20 never exits.
-        let checks = RefCell::new(Vec::new());
-        let kills = RefCell::new(Vec::new());
-        let mut rounds = 0;
-        terminate_groups_with(
-            &[10, 20],
-            |p| {
-                checks.borrow_mut().push(p);
-                let n = checks.borrow().iter().filter(|&&c| c == p).count();
-                p == 20 || n > 1
-            },
-            |p, sig| kills.borrow_mut().push((p, sig)),
-            || {
-                rounds += 1;
-                rounds <= 3
-            },
-            || {},
-        );
-        assert_eq!(
-            kills.into_inner(),
-            [
-                (10, Signal::SIGTERM),
-                (20, Signal::SIGTERM),
-                (20, Signal::SIGKILL)
-            ]
-        );
-        assert_eq!(
-            checks.into_inner().iter().filter(|&&p| p == 10).count(),
-            1,
-            "dropped at its first empty check"
-        );
-    }
 
     fn spec(dir: &Path, cmd: &str) -> ExecSpec {
         let mut env = BTreeMap::new();
@@ -1539,7 +1459,7 @@ mod tests {
         let left = sleeps(&m);
         assert_eq!(left.len(), 1);
         let _ = nix::sys::signal::kill(
-            Pid::from_raw(i32::try_from(left[0]).unwrap()),
+            nix::unistd::Pid::from_raw(i32::try_from(left[0]).unwrap()),
             Signal::SIGKILL,
         );
     }
@@ -1589,7 +1509,7 @@ mod tests {
                 assert_eq!(done.status, ExecStatus::Timeout);
             }
             let _ = nix::sys::signal::kill(
-                Pid::from_raw(i32::try_from(left[0]).unwrap()),
+                nix::unistd::Pid::from_raw(i32::try_from(left[0]).unwrap()),
                 Signal::SIGKILL,
             );
             assert!(gone(&m).await);

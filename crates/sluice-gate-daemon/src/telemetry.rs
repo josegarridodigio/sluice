@@ -34,6 +34,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+pub use sluice_gate_core::unit::{cgroup_of, foreign_cgroup, is_system_root};
+use sluice_gate_core::unit::{kill_leaf, signal_if_same};
+
 use crate::sampler::ProcEntry;
 
 /// `full avg10` of a job's memory pressure, percent, from which the job is
@@ -139,15 +142,6 @@ pub fn leaf_procs(leaf: &Path) -> HashSet<u32> {
 /// tick is logged and nothing is recorded, moved or later killed.
 pub const MAX_ESCAPEES: usize = 64;
 
-/// Pid 0 (what `cgroup.procs` prints for a task whose pid the kernel cannot
-/// translate, such as a dying one), 1 (init) and 2 (the kernel threads'
-/// parent): never a job's process, and the roots under which every other
-/// process descends.
-#[must_use]
-pub fn is_system_root(pid: u32) -> bool {
-    pid <= 2
-}
-
 /// The pids that are never an escapee: `own` (the daemon) and its ancestors
 /// in `table` (the user manager, init).
 #[must_use]
@@ -162,28 +156,6 @@ pub fn protected_pids(table: &[ProcEntry], own: u32) -> HashSet<u32> {
         }
     }
     out
-}
-
-/// True for a cgroup that no job process can have escaped to: outside the
-/// user slice (the system, the root), the user manager's own `init.scope`
-/// and the desktop session (`session.slice`). Chromium escapes into a scope
-/// of `app.slice`.
-#[must_use]
-pub fn foreign_cgroup(cg: &str) -> bool {
-    !cg.starts_with("/user.slice/")
-        || cg.ends_with("/init.scope")
-        || cg.contains("/session.slice/")
-        || cg.ends_with("/session.slice")
-}
-
-/// The cgroup v2 path of `pid` (`/user.slice/...`, the `0::` line of
-/// `/proc/<pid>/cgroup`); `None` when it is gone or has no v2 line.
-#[must_use]
-pub fn cgroup_of(proc_root: &Path, pid: u32) -> Option<String> {
-    let text = std::fs::read_to_string(proc_root.join(pid.to_string()).join("cgroup")).ok()?;
-    text.lines()
-        .find_map(|l| l.strip_prefix("0::"))
-        .map(|p| p.trim().to_owned())
 }
 
 /// True for a cgroup where Sluice itself puts processes, below the daemon's
@@ -324,7 +296,7 @@ pub fn reclaim(leaf: &Path, pid: u32) -> std::io::Result<()> {
 /// and start time through a pidfd so a reused pid is never signalled
 /// (ADR-0028). `since` is when the job started: a member of the leaf that
 /// started earlier is not the job's and is left alone
-/// ([`crate::unit::kill_leaf`], ADR-0031). Returns how many escapees were
+/// ([`kill_leaf`], ADR-0031). Returns how many escapees were
 /// signalled and whether the leaf was killed.
 #[must_use]
 pub fn kill_leftovers(
@@ -333,7 +305,11 @@ pub fn kill_leftovers(
     since: Option<u64>,
     escapees: &[(u32, u64)],
 ) -> (u32, bool) {
-    let leaf_killed = crate::unit::kill_leaf(proc_root, leaf, since).killed;
+    let leaf_killed = {
+        let done = kill_leaf(proc_root, leaf, since);
+        crate::unit::report_refused(leaf, &done.refused);
+        done.killed
+    };
     let mut signalled = 0;
     // Never more than a job can have moved out, never a system root or the
     // daemon itself: a list that says otherwise is a detection error.
@@ -349,31 +325,6 @@ pub fn kill_leftovers(
         }
     }
     (signalled, leaf_killed)
-}
-
-/// Sends `signal` to `pid` when it is still the process that started at
-/// `start`: the pidfd pins the process, then its start time is checked.
-pub(crate) fn signal_if_same(
-    proc_root: &Path,
-    pid: u32,
-    start: u64,
-    signal: nix::sys::signal::Signal,
-) -> bool {
-    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
-    let Some(signal) = Signal::from_named_raw(signal as i32) else {
-        return false;
-    };
-    let Some(raw) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
-        return false;
-    };
-    let Ok(fd) = pidfd_open(raw, PidfdFlags::empty()) else {
-        return false;
-    };
-    let same = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat"))
-        .ok()
-        .and_then(|s| crate::sampler::parse_proc_entry(pid, &s))
-        .is_some_and(|e| e.start == start);
-    same && pidfd_send_signal(&fd, signal).is_ok()
 }
 
 /// The cgroup whose pressure stands for the user's desktop: `session.slice`

@@ -81,6 +81,7 @@ use crate::store::{
     QueuedMeta, RequestRow, Store,
 };
 use crate::telemetry;
+use crate::unit::{JobUnit, UnitSpec};
 use crate::{Error, Result};
 use sluice_gate_core::config::{Fairness, QueueOrder, auto_ceiling};
 
@@ -646,31 +647,38 @@ fn take_lock(path: &Path) -> Result<Flock<File>> {
 }
 
 /// Reconciles every job row a previous instance left `running` (it died
-/// without finishing them: SIGKILL, OOM, crash): process groups that still
-/// hold processes of the run ([`executor::group_is_ours`], which never
-/// matches a reused pid) are terminated together (SIGTERM, 5 s, SIGKILL),
-/// then the rows are closed as `killed` (queued rows as `orphaned`).
-async fn reconcile_orphans(store: &Mutex<Store>, instance: &str) -> Result<()> {
+/// without finishing them: SIGKILL, OOM, crash): what is left of them, in
+/// their process group or in their cgroup leaf (ADR-0031), is ended (SIGTERM,
+/// 5 s, SIGKILL; never a reused pid), then the rows are closed as `killed`
+/// (queued rows as `orphaned`). Only the leaves of these jobs: one of a job
+/// that had finished may hold processes its user keeps on purpose
+/// (`reclaim_escaped = false`).
+async fn reconcile_orphans(
+    store: &Mutex<Store>,
+    instance: &str,
+    containment: Option<&Containment>,
+) -> Result<()> {
+    let jobs = containment.map(|c| c.tree().layout.jobs_dir());
     let orphans = lock(store).orphans(instance)?;
-    let mut alive = Vec::new();
-    for row in &orphans {
-        let Some(pgid) = row.pgid else { continue };
-        if executor::group_is_ours(pgid, row.proc_start_ticks) {
-            tracing::warn!(job = %row.id, gate = %row.gate, pgid, "killing the surviving process group of a job of a previous daemon");
-            alive.push(pgid);
-        } else {
-            tracing::info!(job = %row.id, gate = %row.gate, pgid, "job of a previous daemon is no longer running");
-        }
-    }
-    if !alive.is_empty() {
-        tokio::task::spawn_blocking(move || {
-            executor::terminate_groups_blocking(&alive, executor::KILL_GRACE);
+    let units: Vec<JobUnit> = orphans
+        .iter()
+        .filter_map(|row| {
+            let leaf = jobs.as_ref().map(|dir| dir.join(&row.id));
+            let unit = orphan_unit(row, leaf.as_deref())?;
+            if unit.is_left() {
+                tracing::warn!(job = %row.id, gate = %row.gate, pgid = unit.leader(), "killing what is left of a job of a previous daemon");
+                Some(unit)
+            } else {
+                tracing::info!(job = %row.id, gate = %row.gate, pgid = unit.leader(), "job of a previous daemon is no longer running");
+                None
+            }
         })
-        .await
-        .map_err(|e| Error::Io {
-            context: "terminating orphaned process groups".to_owned(),
-            source: std::io::Error::other(e),
-        })?;
+        .collect();
+    end_orphans(units).await?;
+    if let Some(c) = containment {
+        for row in &orphans {
+            c.release_job(&row.id);
+        }
     }
     let (killed, orphaned) = lock(store).close_orphans(instance, now_ms())?;
     if killed + orphaned > 0 {
@@ -678,6 +686,33 @@ async fn reconcile_orphans(store: &Mutex<Store>, instance: &str) -> Result<()> {
             "closed {killed} running job(s) of previous daemons as killed and {orphaned} queued one(s) as orphaned"
         );
     }
+    Ok(())
+}
+
+/// The unit of a job a previous daemon left running; `None` when its leader
+/// was not recorded well enough to be told from another process.
+fn orphan_unit(row: &JobRow, leaf: Option<&Path>) -> Option<JobUnit> {
+    Some(JobUnit::new(&UnitSpec {
+        leader: u32::try_from(row.pgid?).ok().filter(|&p| p > 1)?,
+        leader_ticks: Some(row.proc_start_ticks?),
+        leaf,
+        ..UnitSpec::default()
+    }))
+}
+
+async fn end_orphans(units: Vec<JobUnit>) -> Result<()> {
+    if units.is_empty() {
+        return Ok(());
+    }
+    let refused = tokio::task::spawn_blocking(move || {
+        crate::unit::end_all_blocking(&units, executor::KILL_GRACE)
+    })
+    .await
+    .map_err(|e| Error::Io {
+        context: "ending orphaned jobs".to_owned(),
+        source: std::io::Error::other(e),
+    })?;
+    crate::unit::report_refused(Path::new("a previous daemon's"), &refused);
     Ok(())
 }
 
@@ -901,12 +936,9 @@ pub async fn run(config: DaemonConfig, shutdown: impl Future<Output = ()> + Send
     let growth = load_growth(&store);
     let (allowed_cpus, cpus) = daemon_cpus(&config.proc_root);
     let store = Mutex::new(store);
-    if let Err(e) = reconcile_orphans(&store, &instance).await {
-        tracing::warn!("orphan reconciliation failed: {e}");
-    }
-
     // Containment first, so the reaper (and every job) is born in the
-    // daemon's cgroup. Detection and unit creation shell out to `systemctl`
+    // daemon's cgroup, and so that a daemon started from inside a job of the
+    // previous one has left that job's cgroup before it is cleaned up. Detection and unit creation shell out to `systemctl`
     // and `busctl`: off the async threads.
     let (containment, containment_off) = match config.containment.clone() {
         Some(setup) => {
@@ -926,6 +958,9 @@ pub async fn run(config: DaemonConfig, shutdown: impl Future<Output = ()> + Send
         ),
         None => (None, None),
     };
+    if let Err(e) = reconcile_orphans(&store, &instance, containment.as_ref()).await {
+        tracing::warn!("orphan reconciliation failed: {e}");
+    }
     let reaper = start_reaper(&config);
     if let (Some(c), Some(pid)) = (&containment, reaper.as_ref().and_then(Reaper::pid)) {
         c.adopt_reaper(pid);
@@ -2652,7 +2687,7 @@ async fn launch_placed(shared: &Shared, id: &str, spec: ExecSpec) -> Option<Fini
     let info = running.info().clone();
     let handle = running.handle();
     if let Some(r) = &shared.reaper {
-        r.track(info.pgid, info.proc_start_ticks);
+        r.track(handle.unit());
     }
     shared.store("recording the start", |s| {
         s.mark_started(
@@ -2694,7 +2729,7 @@ async fn launch_placed(shared: &Shared, id: &str, spec: ExecSpec) -> Option<Fini
         handle.cancel();
         let _ = running.wait().await;
         if let Some(r) = &shared.reaper {
-            r.untrack(info.pgid);
+            r.untrack(handle.unit());
         }
         return None;
     };
@@ -2715,7 +2750,7 @@ async fn launch_placed(shared: &Shared, id: &str, spec: ExecSpec) -> Option<Fini
         }
     };
     if let Some(r) = &shared.reaper {
-        r.untrack(info.pgid);
+        r.untrack(handle.unit());
     }
     if let Some(entry) = shared.state().jobs.get_mut(id) {
         entry

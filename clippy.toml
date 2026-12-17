@@ -1,0 +1,10 @@
+# A pid or a group id alone does not say which process it names, and a job is
+# more than its process group (ADR-0031). `sluice_gate_core::unit` is the one
+# module that signals processes.
+disallowed-methods = [
+  { path = "nix::sys::signal::kill", reason = "end a job through `sluice_gate_core::unit::JobUnit`; signal one process with `unit::signal_if_same`" },
+  { path = "nix::sys::signal::killpg", reason = "end a job through `sluice_gate_core::unit::JobUnit`" },
+  { path = "rustix::process::kill_process", reason = "use `sluice_gate_core::unit::signal_if_same`" },
+  { path = "rustix::process::kill_process_group", reason = "end a job through `sluice_gate_core::unit::JobUnit`" },
+  { path = "rustix::process::pidfd_send_signal", reason = "use `sluice_gate_core::unit::signal_if_same`" },
+]

@@ -5,6 +5,10 @@
 //! `sluice mcp` through an rmcp child-process client.
 //!
 //! Evidence and coverage notes: `kb/sluice/changes/phase-6-acceptance.md`.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "signals only processes the test started"
+)]
 
 mod common;
 

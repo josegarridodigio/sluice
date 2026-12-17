@@ -1,5 +1,9 @@
 //! End-to-end tests of the daemon: a real socket, real gate processes and a
 //! throwaway git repository.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "signals only processes the test started"
+)]
 
 use std::collections::BTreeMap;
 use std::os::unix::process::CommandExt;
