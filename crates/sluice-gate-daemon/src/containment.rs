@@ -566,7 +566,9 @@ fn is_stopgap_holder(cmdline: &[u8]) -> bool {
 /// stopgap `sleep 86400` processes found in `holder/` (only there, only that
 /// exact command line; never the daemon's own holder).
 fn retire_stopgap_holders(holder_dir: &Path, own: u32) {
-    use nix::sys::signal::{Signal, kill};
+    use nix::sys::signal::Signal;
+    use sluice_gate_core::unit::{read_proc, signal_if_same};
+    let proc_root = Path::new("/proc");
     let Ok(text) = std::fs::read_to_string(holder_dir.join("cgroup.procs")) else {
         return;
     };
@@ -574,11 +576,14 @@ fn retire_stopgap_holders(holder_dir: &Path, own: u32) {
         if pid == own {
             continue;
         }
+        let Some(found) = read_proc(proc_root, pid) else {
+            continue;
+        };
         let stopgap =
             std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| is_stopgap_holder(&c));
-        if stopgap && let Ok(raw) = i32::try_from(pid) {
+        if stopgap {
             tracing::debug!(pid, "containment: retiring the hook's stopgap holder");
-            let _ = kill(nix::unistd::Pid::from_raw(raw), Signal::SIGTERM);
+            signal_if_same(proc_root, pid, found.start, Signal::SIGTERM);
         }
     }
 }

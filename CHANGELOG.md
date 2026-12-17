@@ -11,7 +11,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A job no longer waits long for what its command left running** (ADR-0031). When a
+  process still holds the output after the command ended, the job ends after 5 s if the
+  command failed or if that process is idle, and after 30 s at most if it is still working.
+  Before, it waited until that process ended or the gate's timeout (30 minutes by default):
+  test suites that went on after another package had failed held their job for up to 227 s
+  on a real machine. The result stays the command's, and `sluice run`, `sluice exec`, MCP
+  `verify` and the log say what was stopped. If a gate that passes does work in the
+  background that matters, make its command `wait` for it.
+- **Gates that run through pnpm 12 may run fewer at a time.** Their learned weight follows
+  their real CPU use again (see below). Measurements of earlier releases that look lost no
+  longer lower a weight; nothing to configure.
+
 ### Fixed
+
+- **What a job runs in another process group is measured and ended** (ADR-0031, issue #12).
+  The daemon knew a job by its process group, which `setsid` and every script of pnpm 12
+  leave. Their CPU counted as zero, so learned weights fell to the floor and the machine was
+  over-committed; and a timeout, a cancel or Ctrl-C could miss them and leave the job open
+  until they ended. CPU now comes from the job's cgroup, and ending a job ends everything in it. Without
+  cgroups, the processes that hold the job's output are found and ended too. With
+  `[containment] reclaim_escaped = false`, what moved out of the job is still left alone.
+- **The same holds when the daemon dies and where there is no daemon** (ADR-0031). The
+  companion process that ends the jobs of a dead daemon, and the next daemon, also end what
+  had left their process group but is in the job's cgroup or holds its output. So do the timeouts of the merge queue's push (a `pre-push`
+  hook that goes through pnpm 12), of its calls to `git` and the forge, and of `sluice run`
+  and `sluice exec` without a daemon; `sluice run` there no longer waits without limit for
+  the output either.
+- **The kill at the end of a job checks what it kills.** A process that started before the
+  job, the daemon and its ancestors are never killed with a job's cgroup, whatever a wrong
+  reading put there (the 2026-11-11 incident fixed in 0.12.1).
 
 ## [0.12.2] - 2026-11-13
 

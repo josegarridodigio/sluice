@@ -9,7 +9,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::git::{DEADLINE_GRACE, DEADLINE_POLL, EnvMap, drain, signal_group};
+use crate::git::{DEADLINE_GRACE, EnvMap, drain};
+use crate::unit::{self, JobUnit};
 use crate::which;
 
 /// A time budget shared by the calls of one probe.
@@ -74,6 +75,7 @@ pub fn run(
 ) -> Result<Captured, RunError> {
     let path = which::resolve(program, env, cwd, true).map_err(|_| RunError::Missing)?;
     let timeout = budget.slice(cap).ok_or(RunError::Timeout)?;
+    let spawned_at = unit::boot_ticks();
     let mut child = Command::new(path)
         .args(args)
         .current_dir(cwd)
@@ -85,27 +87,12 @@ pub fn run(
         .process_group(0)
         .spawn()
         .map_err(|e| RunError::Failed(e.to_string()))?;
+    let job = JobUnit::of_child(&child, spawned_at, false, true);
     let out = child.stdout.take().map(drain);
     let err = child.stderr.take().map(drain);
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(DEADLINE_POLL),
-            Ok(None) | Err(_) => break None,
-        }
-    };
-    let Some(status) = status else {
-        let pgid = child.id();
-        signal_group(pgid, nix::sys::signal::Signal::SIGTERM);
-        let grace = Instant::now() + DEADLINE_GRACE;
-        while Instant::now() < grace && matches!(child.try_wait(), Ok(None)) {
-            std::thread::sleep(DEADLINE_POLL);
-        }
-        signal_group(pgid, nix::sys::signal::Signal::SIGKILL);
-        let _ = child.wait();
-        return Err(RunError::Timeout);
-    };
+    let status =
+        unit::wait_deadline(&mut child, &job, deadline, DEADLINE_GRACE).ok_or(RunError::Timeout)?;
     let text = |rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>| {
         let bytes = rx
             .and_then(|rx| rx.recv_timeout(DEADLINE_GRACE).ok())

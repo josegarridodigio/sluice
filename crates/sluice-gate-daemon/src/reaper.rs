@@ -3,8 +3,8 @@
 //!
 //! Design: `kb/sluice/design/executor.md`, section "Daemon death". The
 //! daemon starts one reaper with a pipe on its stdin and tells it about
-//! every gate it spawns (`+ <pgid> <ticks>`) and every gate that ended
-//! (`- <pgid>`). The reaper is started through a short-lived intermediate
+//! every gate it spawns (`+ ` and [`JobUnit::to_line`]) and every gate that
+//! ended (`- <pid>`). The reaper is started through a short-lived intermediate
 //! process ([`ReaperCommand`], `sluice daemon reaper --detach`) that
 //! starts the real reaper ([`detach`]) and exits, so the reaper is not a
 //! descendant of the daemon: it belongs to the gates' supervision, not to
@@ -12,9 +12,9 @@
 //! subreaper). The write end of the pipe lives only
 //! in the daemon (close-on-exec), so the kernel closes it when the daemon
 //! exits for any reason, SIGKILL included. On end of file the reaper
-//! terminates every group still registered (SIGTERM, grace, SIGKILL),
-//! checking each with [`executor::group_is_ours`] so that a reused pid is
-//! never signalled, and exits. A clean daemon exit finds nothing left to
+//! ends every job still registered (SIGTERM, grace, SIGKILL): its group, its
+//! cgroup leaf and what holds its output (ADR-0031), never a reused pid, and
+//! exits. A clean daemon exit finds nothing left to
 //! kill. No `unsafe` and no `PR_SET_PDEATHSIG` (see the design note for
 //! why).
 
@@ -26,7 +26,7 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::executor;
+use crate::unit::{JobUnit, end_all_blocking};
 
 /// How a process is started: the daemon's intermediate step
 /// (`sluice daemon reaper --detach`) and, from there, the reaper itself.
@@ -134,16 +134,16 @@ impl Reaper {
         }
     }
 
-    /// Registers a gate's process group.
-    pub fn track(&self, pgid: i32, leader_ticks: Option<u64>) {
-        if let Some(ticks) = leader_ticks {
-            self.send(&format!("+ {pgid} {ticks}\n"));
+    /// Registers a running job.
+    pub fn track(&self, unit: &JobUnit) {
+        if let Some(line) = unit.to_line() {
+            self.send(&format!("+ {line}\n"));
         }
     }
 
-    /// Forgets a gate's process group (the job ended).
-    pub fn untrack(&self, pgid: i32) {
-        self.send(&format!("- {pgid}\n"));
+    /// Forgets a job that ended.
+    pub fn untrack(&self, unit: &JobUnit) {
+        self.send(&format!("- {}\n", unit.leader()));
     }
 
     /// Closes the pipe: the reaper finds nothing registered and exits.
@@ -154,43 +154,33 @@ impl Reaper {
     }
 }
 
-/// Body of the reaper process: reads `+ <pgid> <ticks>` / `- <pgid>` lines
-/// until end of file (or a read error), then terminates every registered
-/// group that still holds processes of its run and returns how many it
-/// signalled. Malformed lines are ignored.
+/// Body of the reaper process: reads `+ <unit>` / `- <pid>` lines until end
+/// of file (or a read error), then ends every registered job of which
+/// anything is left and returns how many there were. Malformed lines are
+/// ignored.
 pub fn serve(input: impl BufRead, grace: Duration) -> usize {
-    let mut groups: BTreeMap<i32, u64> = BTreeMap::new();
+    let mut jobs: BTreeMap<u32, JobUnit> = BTreeMap::new();
     for line in input.lines() {
         let Ok(line) = line else { break };
-        let mut parts = line.split_whitespace();
-        match (
-            parts.next(),
-            parts.next().and_then(|p| p.parse::<i32>().ok()),
-        ) {
-            (Some("+"), Some(pgid)) => {
-                if let Some(ticks) = parts.next().and_then(|t| t.parse::<u64>().ok()) {
-                    groups.insert(pgid, ticks);
-                }
-            }
-            (Some("-"), Some(pgid)) => {
-                groups.remove(&pgid);
-            }
-            _ => {}
+        if let Some(unit) = line.strip_prefix("+ ").and_then(JobUnit::from_line) {
+            jobs.insert(unit.leader(), unit);
+        } else if let Some(pid) = line.strip_prefix("- ").and_then(|p| p.trim().parse().ok()) {
+            jobs.remove(&pid);
         }
     }
-    let alive: Vec<i32> = groups
-        .into_iter()
-        .filter(|&(pgid, ticks)| executor::group_is_ours(pgid, Some(ticks)))
-        .map(|(pgid, _)| pgid)
-        .collect();
-    if !alive.is_empty() {
+    let left: Vec<JobUnit> = jobs.into_values().filter(JobUnit::is_left).collect();
+    if !left.is_empty() {
+        let pids: Vec<u32> = left.iter().map(JobUnit::leader).collect();
         eprintln!(
-            "sluice reaper: the daemon is gone; terminating {} gate process group(s): {alive:?}",
-            alive.len()
+            "sluice reaper: the daemon is gone; terminating {} gate job(s): {pids:?}",
+            left.len()
         );
-        executor::terminate_groups_blocking(&alive, grace);
+        let refused = end_all_blocking(&left, grace);
+        if !refused.is_empty() {
+            eprintln!("sluice reaper: left alone, not the jobs': {refused:?}");
+        }
     }
-    alive.len()
+    left.len()
 }
 
 #[cfg(test)]
@@ -237,7 +227,7 @@ mod tests {
             .unwrap();
         let pgid = i32::try_from(gate.id()).unwrap();
         assert!(wait_until(Duration::from_secs(10), || members(pgid).len() == 3));
-        let ticks = executor::proc_start_ticks(gate.id()).unwrap();
+        let ticks = crate::executor::proc_start_ticks(gate.id()).unwrap();
         // A second, unrelated group that was untracked must survive.
         let mut other = Command::new("sleep")
             .arg("307.75")
@@ -245,7 +235,7 @@ mod tests {
             .spawn()
             .unwrap();
         let other_pgid = i32::try_from(other.id()).unwrap();
-        let other_ticks = executor::proc_start_ticks(other.id()).unwrap();
+        let other_ticks = crate::executor::proc_start_ticks(other.id()).unwrap();
         let input =
             format!("+ {pgid} {ticks}\n+ {other_pgid} {other_ticks}\n- {other_pgid}\nnonsense\n");
         let n = serve(input.as_bytes(), Duration::from_secs(5));
@@ -272,12 +262,43 @@ mod tests {
             .spawn()
             .unwrap();
         let pgid = i32::try_from(victim.id()).unwrap();
-        let ticks = executor::proc_start_ticks(victim.id()).unwrap();
+        let ticks = crate::executor::proc_start_ticks(victim.id()).unwrap();
         // Recorded ticks that differ from the live process: a reused pid.
         let input = format!("+ {pgid} {}\n", ticks + 1);
         assert_eq!(serve(input.as_bytes(), Duration::from_secs(1)), 0);
         assert!(victim.try_wait().unwrap().is_none());
         victim.kill().unwrap();
         victim.wait().unwrap();
+    }
+
+    /// A job that moved to a session of its own (pnpm 12 does it with a
+    /// group) dies with the daemon too, found through its output.
+    #[test]
+    fn end_of_input_ends_what_left_the_group() {
+        use std::io::BufRead as _;
+        let mut gate = Command::new("sh")
+            .args(["-c", "setsid sh -c 'echo $$; exec sleep 309.25'; true"])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let unit = JobUnit::of_child(&gate, None, false, true);
+        let line = unit.to_line().unwrap();
+        let mut out = std::io::BufReader::new(gate.stdout.take().unwrap());
+        let mut pid = String::new();
+        out.read_line(&mut pid).unwrap();
+        let pid: u32 = pid.trim().parse().unwrap();
+        // The daemon died: its end of the pipe is closed.
+        drop(out);
+        let reaped = std::thread::spawn(move || gate.wait());
+        assert_eq!(
+            serve(format!("+ {line}\n").as_bytes(), Duration::from_secs(5)),
+            1
+        );
+        let _ = reaped.join();
+        assert!(wait_until(Duration::from_secs(5), || {
+            sluice_gate_core::unit::read_proc(std::path::Path::new("/proc"), pid)
+                .is_none_or(|p| p.zombie)
+        }));
     }
 }

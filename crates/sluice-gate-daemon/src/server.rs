@@ -77,10 +77,11 @@ use crate::scheduler::{
 use crate::settle;
 use crate::stall::StallWatch;
 use crate::store::{
-    FinishMeta, GateMemory, GateStat, JobPressure, JobRow, JobState, OutsideGrowth, QueuedMeta,
-    RequestRow, Store,
+    CpuAudit, FinishMeta, GateMemory, GateStat, JobPressure, JobRow, JobState, OutsideGrowth,
+    QueuedMeta, RequestRow, Store,
 };
 use crate::telemetry;
+use crate::unit::{JobUnit, UnitSpec};
 use crate::{Error, Result};
 use sluice_gate_core::config::{Fairness, QueueOrder, auto_ceiling};
 
@@ -210,12 +211,13 @@ enum JobEvent {
 type StatsKey = sched::LearnKey;
 
 /// Recent measured runs of each gate (newest last, at most
-/// [`sched::LEARN_WINDOW`]): `(demand_milli, wall_ms)`.
+/// [`sched::LEARN_WINDOW`]): `(demand_milli, wall_ms)`, without a demand when
+/// it was probably not measured ([`GateStat::taught_demand`]).
 #[derive(Debug, Default)]
-struct StatsCache(HashMap<StatsKey, std::collections::VecDeque<(u32, u64)>>);
+struct StatsCache(HashMap<StatsKey, std::collections::VecDeque<(Option<u32>, u64)>>);
 
 impl StatsCache {
-    fn push(&mut self, key: StatsKey, demand_milli: u32, wall_ms: u64) {
+    fn push(&mut self, key: StatsKey, demand_milli: Option<u32>, wall_ms: u64) {
         let runs = self.0.entry(key).or_default();
         runs.push_back((demand_milli, wall_ms));
         while runs.len() > sched::LEARN_WINDOW {
@@ -228,7 +230,7 @@ impl StatsCache {
         let Some(runs) = self.0.get(key) else {
             return (Vec::new(), None);
         };
-        let demands: Vec<u32> = runs.iter().map(|r| r.0).collect();
+        let demands: Vec<u32> = runs.iter().filter_map(|r| r.0).collect();
         let walls: Vec<u64> = runs.iter().map(|r| r.1).collect();
         (demands, sched::expected_ms(&walls))
     }
@@ -645,31 +647,38 @@ fn take_lock(path: &Path) -> Result<Flock<File>> {
 }
 
 /// Reconciles every job row a previous instance left `running` (it died
-/// without finishing them: SIGKILL, OOM, crash): process groups that still
-/// hold processes of the run ([`executor::group_is_ours`], which never
-/// matches a reused pid) are terminated together (SIGTERM, 5 s, SIGKILL),
-/// then the rows are closed as `killed` (queued rows as `orphaned`).
-async fn reconcile_orphans(store: &Mutex<Store>, instance: &str) -> Result<()> {
+/// without finishing them: SIGKILL, OOM, crash): what is left of them, in
+/// their process group or in their cgroup leaf (ADR-0031), is ended (SIGTERM,
+/// 5 s, SIGKILL; never a reused pid), then the rows are closed as `killed`
+/// (queued rows as `orphaned`). Only the leaves of these jobs: one of a job
+/// that had finished may hold processes its user keeps on purpose
+/// (`reclaim_escaped = false`).
+async fn reconcile_orphans(
+    store: &Mutex<Store>,
+    instance: &str,
+    containment: Option<&Containment>,
+) -> Result<()> {
+    let jobs = containment.map(|c| c.tree().layout.jobs_dir());
     let orphans = lock(store).orphans(instance)?;
-    let mut alive = Vec::new();
-    for row in &orphans {
-        let Some(pgid) = row.pgid else { continue };
-        if executor::group_is_ours(pgid, row.proc_start_ticks) {
-            tracing::warn!(job = %row.id, gate = %row.gate, pgid, "killing the surviving process group of a job of a previous daemon");
-            alive.push(pgid);
-        } else {
-            tracing::info!(job = %row.id, gate = %row.gate, pgid, "job of a previous daemon is no longer running");
-        }
-    }
-    if !alive.is_empty() {
-        tokio::task::spawn_blocking(move || {
-            executor::terminate_groups_blocking(&alive, executor::KILL_GRACE);
+    let units: Vec<JobUnit> = orphans
+        .iter()
+        .filter_map(|row| {
+            let leaf = jobs.as_ref().map(|dir| dir.join(&row.id));
+            let unit = orphan_unit(row, leaf.as_deref())?;
+            if unit.is_left() {
+                tracing::warn!(job = %row.id, gate = %row.gate, pgid = unit.leader(), "killing what is left of a job of a previous daemon");
+                Some(unit)
+            } else {
+                tracing::info!(job = %row.id, gate = %row.gate, pgid = unit.leader(), "job of a previous daemon is no longer running");
+                None
+            }
         })
-        .await
-        .map_err(|e| Error::Io {
-            context: "terminating orphaned process groups".to_owned(),
-            source: std::io::Error::other(e),
-        })?;
+        .collect();
+    end_orphans(units).await?;
+    if let Some(c) = containment {
+        for row in &orphans {
+            c.release_job(&row.id);
+        }
     }
     let (killed, orphaned) = lock(store).close_orphans(instance, now_ms())?;
     if killed + orphaned > 0 {
@@ -677,6 +686,33 @@ async fn reconcile_orphans(store: &Mutex<Store>, instance: &str) -> Result<()> {
             "closed {killed} running job(s) of previous daemons as killed and {orphaned} queued one(s) as orphaned"
         );
     }
+    Ok(())
+}
+
+/// The unit of a job a previous daemon left running; `None` when its leader
+/// was not recorded well enough to be told from another process.
+fn orphan_unit(row: &JobRow, leaf: Option<&Path>) -> Option<JobUnit> {
+    Some(JobUnit::new(&UnitSpec {
+        leader: u32::try_from(row.pgid?).ok().filter(|&p| p > 1)?,
+        leader_ticks: Some(row.proc_start_ticks?),
+        leaf,
+        ..UnitSpec::default()
+    }))
+}
+
+async fn end_orphans(units: Vec<JobUnit>) -> Result<()> {
+    if units.is_empty() {
+        return Ok(());
+    }
+    let refused = tokio::task::spawn_blocking(move || {
+        crate::unit::end_all_blocking(&units, executor::KILL_GRACE)
+    })
+    .await
+    .map_err(|e| Error::Io {
+        context: "ending orphaned jobs".to_owned(),
+        source: std::io::Error::other(e),
+    })?;
+    crate::unit::report_refused(Path::new("a previous daemon's"), &refused);
     Ok(())
 }
 
@@ -764,7 +800,8 @@ fn load_stats(store: &Store) -> StatsCache {
     match store.gate_stats_recent(sched::LEARN_WINDOW) {
         Ok(rows) => {
             for r in rows {
-                stats.push((r.repo, r.gate, r.cmd_hash), r.demand_milli, r.wall_ms);
+                let demand = r.taught_demand();
+                stats.push((r.repo, r.gate, r.cmd_hash), demand, r.wall_ms);
             }
         }
         Err(e) => tracing::warn!("cannot load the gate statistics: {e}"),
@@ -899,12 +936,9 @@ pub async fn run(config: DaemonConfig, shutdown: impl Future<Output = ()> + Send
     let growth = load_growth(&store);
     let (allowed_cpus, cpus) = daemon_cpus(&config.proc_root);
     let store = Mutex::new(store);
-    if let Err(e) = reconcile_orphans(&store, &instance).await {
-        tracing::warn!("orphan reconciliation failed: {e}");
-    }
-
     // Containment first, so the reaper (and every job) is born in the
-    // daemon's cgroup. Detection and unit creation shell out to `systemctl`
+    // daemon's cgroup, and so that a daemon started from inside a job of the
+    // previous one has left that job's cgroup before it is cleaned up. Detection and unit creation shell out to `systemctl`
     // and `busctl`: off the async threads.
     let (containment, containment_off) = match config.containment.clone() {
         Some(setup) => {
@@ -924,6 +958,9 @@ pub async fn run(config: DaemonConfig, shutdown: impl Future<Output = ()> + Send
         ),
         None => (None, None),
     };
+    if let Err(e) = reconcile_orphans(&store, &instance, containment.as_ref()).await {
+        tracing::warn!("orphan reconciliation failed: {e}");
+    }
     let reaper = start_reaper(&config);
     if let (Some(c), Some(pid)) = (&containment, reaper.as_ref().and_then(Reaper::pid)) {
         c.adopt_reaper(pid);
@@ -1204,13 +1241,19 @@ fn sample_tick(shared: &Shared) -> bool {
     };
     let proc_root = &shared.config.proc_root;
     let times = sampler::read_proc_stat(proc_root, shared.allowed_cpus.as_ref());
-    let (queued, gates): (bool, Vec<(String, i32, u32)>) = {
+    let (queued, gates): (bool, Vec<SampledJob>) = {
         let st = shared.state();
         let gates = st
             .jobs
             .iter()
             .filter(|(_, e)| e.stats_key.is_some())
-            .filter_map(|(id, e)| e.process.as_ref().map(|p| (id.clone(), p.pgid, p.pid)))
+            .filter_map(|(id, e)| {
+                Some(SampledJob {
+                    id: id.clone(),
+                    process: e.process.clone()?,
+                    escapees: e.telemetry.known_escapees(),
+                })
+            })
             .collect();
         (st.sched.has_queued(), gates)
     };
@@ -1222,10 +1265,13 @@ fn sample_tick(shared: &Shared) -> bool {
         let samples = read_job_samples(shared, &table, gates);
         let info = memory::read_meminfo(proc_root);
         let mut st = shared.state();
-        for (id, tasks, leader, working_set) in samples {
-            if let Some(entry) = st.jobs.get_mut(&id) {
-                entry.usage.update(&tasks, leader);
-                entry.usage.observe_memory(working_set);
+        for s in samples {
+            if let Some(entry) = st.jobs.get_mut(&s.id) {
+                entry
+                    .usage
+                    .update(&s.tasks, &s.outside, s.leader_ticks, s.born);
+                entry.usage.observe_leaf_cpu(s.leaf_cpu_us);
+                entry.usage.observe_memory(s.working_set);
             }
         }
         // Memory outside gates, the same reading for every running job.
@@ -1683,39 +1729,84 @@ fn cancel_for_memory(shared: &Shared, now: u64, victim: &Victim, full_avg10: Opt
     );
 }
 
-/// One running gate's readings of a tick: tasks, leader ticks and working set.
-type JobSample = (String, Vec<sampler::TaskReading>, Option<u64>, WorkingSet);
+/// A running job to sample.
+struct SampledJob {
+    id: String,
+    process: ProcessInfo,
+    /// Processes seen outside the job's leaf, by pid and start time.
+    escapees: Vec<(u32, u64)>,
+}
 
-/// Reads the CPU tasks and the memory of every running gate (`(id, pgid,
-/// leader pid)`). The working set is `anon` + swap of the job's leaf, or, when
-/// the machine gives no leaf, the summed resident set of its process group.
+/// One running job's readings of a tick.
+struct JobSample {
+    id: String,
+    tasks: Vec<sampler::TaskReading>,
+    /// Tasks of the job that live outside its leaf.
+    outside: Vec<sampler::TaskReading>,
+    leader_ticks: Option<u64>,
+    leaf_cpu_us: Option<u64>,
+    /// Start of the job, ticks.
+    born: Option<u64>,
+    working_set: WorkingSet,
+}
+
+/// Reads the CPU and the memory of every running job. Its processes are those
+/// of its leaf; where the machine gives none, its process group and the
+/// descendants of its leader, whatever group they put themselves in. The
+/// working set is `anon` + swap of the leaf or their summed resident set.
 fn read_job_samples(
     shared: &Shared,
     table: &[sampler::ProcEntry],
-    gates: Vec<(String, i32, u32)>,
+    jobs: Vec<SampledJob>,
 ) -> Vec<JobSample> {
     let proc_root = &shared.config.proc_root;
-    let groups: std::collections::HashSet<i32> = gates.iter().map(|g| g.1).collect();
+    let groups: std::collections::HashSet<i32> = jobs.iter().map(|j| j.process.pgid).collect();
     let members = sampler::members_of(table, &groups);
-    gates
-        .into_iter()
-        .map(|(id, pgid, leader)| {
-            let pids = members.get(&pgid).map_or(&[][..], Vec::as_slice);
-            let tasks = pids
-                .iter()
-                .flat_map(|&pid| sampler::read_tasks(proc_root, pid))
-                .collect();
-            let working_set = shared
+    let tasks_of = |pids: &[u32]| -> Vec<sampler::TaskReading> {
+        pids.iter()
+            .flat_map(|&pid| sampler::read_tasks(proc_root, pid))
+            .collect()
+    };
+    jobs.into_iter()
+        .map(|job| {
+            let leaf = shared
                 .containment
                 .as_ref()
-                .and_then(|c| memory::read_cgroup(&c.tree().layout.jobs_dir().join(&id)))
-                .unwrap_or_else(|| memory::read_rss(proc_root, pids));
-            (
-                id,
-                tasks,
-                sampler::leader_ticks(proc_root, leader),
-                working_set,
-            )
+                .map(|c| c.tree().layout.jobs_dir().join(&job.id));
+            let mut pids = leaf.as_deref().map_or_default(crate::unit::leaf_pids);
+            // Empty also when the job could not be moved into its leaf.
+            let placed = !pids.is_empty();
+            let mut outside = Vec::new();
+            if placed {
+                outside.extend(
+                    table
+                        .iter()
+                        .filter(|p| job.escapees.contains(&(p.pid, p.start)))
+                        .map(|p| p.pid)
+                        .filter(|pid| !pids.contains(pid)),
+                );
+            } else {
+                pids = sampler::descendants(table, job.process.pid);
+                pids.extend(members.get(&job.process.pgid).into_iter().flatten());
+                pids.sort_unstable();
+                pids.dedup();
+            }
+            JobSample {
+                tasks: tasks_of(&pids),
+                outside: tasks_of(&outside),
+                leader_ticks: sampler::leader_ticks(proc_root, job.process.pid),
+                leaf_cpu_us: leaf
+                    .as_deref()
+                    .filter(|_| placed)
+                    .and_then(crate::stall::read_leaf)
+                    .map(|r| r.cpu_us),
+                born: job.process.proc_start_ticks,
+                working_set: leaf
+                    .as_deref()
+                    .and_then(memory::read_cgroup)
+                    .unwrap_or_else(|| memory::read_rss(proc_root, &pids)),
+                id: job.id,
+            }
         })
         .collect()
 }
@@ -2087,8 +2178,7 @@ fn close_job(
         let learned = entry
             .as_ref()
             .zip(demand)
-            .zip(wall_ms)
-            .and_then(|((e, d), wall)| learned_stat(e, &outcome, label, id, now, (d, wall)));
+            .and_then(|(e, d)| learned_stat(e, &outcome, label, id, now, d));
         let memory = entry
             .as_ref()
             .and_then(|e| learned_memory(e.stats_key.as_ref()?, &e.usage, &outcome, id, now));
@@ -2162,7 +2252,7 @@ fn learned_stat(
     label: &str,
     id: &str,
     now: u64,
-    (demand, wall_ms): (sampler::Demand, u64),
+    demand: sampler::Demand,
 ) -> Option<(StatsKey, GateStat)> {
     let key = entry
         .stats_key
@@ -2177,10 +2267,14 @@ fn learned_stat(
             job_id: id.to_owned(),
             finished_at: now,
             outcome: label.to_owned(),
-            wall_ms,
+            wall_ms: demand.wall_ms,
             cpu_ms: demand.cpu_ms,
             run_delay_ms: demand.run_delay_ms,
             demand_milli: demand.demand_milli,
+            audit: Some(CpuAudit {
+                exact: demand.exact,
+                sampled_ms: demand.sampled_ms,
+            }),
         },
     ))
 }
@@ -2335,7 +2429,7 @@ fn announce_closed(shared: &Shared, id: &str, closed: Closed) {
         // this key take the new learned weight at the next admission pass.
         let demands = {
             let mut stats = lock(&shared.stats);
-            stats.push(key.clone(), stat.demand_milli, stat.wall_ms);
+            stats.push(key.clone(), stat.taught_demand(), stat.wall_ms);
             stats.history(&key).0
         };
         shared.state().sched.set_learned(key, &demands);
@@ -2400,6 +2494,9 @@ fn exec_spec(shared: &Shared, request: &RunRequest, id: &str, log_path: &Path) -
         ionice: shared.config.ionice,
         log_path: log_path.to_path_buf(),
         wrapper: Vec::new(),
+        leaf: None,
+        end_escaped: true,
+        drain: executor::DrainLimits::default(),
     }
 }
 
@@ -2436,7 +2533,8 @@ async fn launch(shared: &Arc<Shared>, id: &str, mut spec: ExecSpec) -> Option<La
     // Containment: the job starts through `sluice cg-exec <leaf> --` in its
     // own leaf of the daemon scope, and the leaf goes away with the job.
     // Without a leaf the helper still raises the job's `oom_score_adj`.
-    spec.wrapper = job_wrapper(shared, id);
+    (spec.wrapper, spec.leaf) = job_wrapper(shared, id);
+    spec.end_escaped = shared.config.user.containment.reclaim_escaped;
     let finished = launch_placed(shared, id, spec).await;
     let memory_kill = match &finished {
         Some(f) if shared.containment.is_some() => job_memory_end(shared, id, &gate, f).await,
@@ -2444,7 +2542,14 @@ async fn launch(shared: &Arc<Shared>, id: &str, mut spec: ExecSpec) -> Option<La
     };
     if let Some(c) = &shared.containment {
         if shared.config.user.containment.reclaim_escaped {
-            kill_leftovers(shared, c, id);
+            let (shared, id) = (Arc::clone(shared), id.to_owned());
+            let _ = tokio::task::spawn_blocking(move || kill_leftovers(&shared, &id)).await;
+        }
+        // The leaf goes away with its counters: its last word on the CPU.
+        let leaf = c.tree().layout.jobs_dir().join(id);
+        let cpu = crate::stall::read_leaf(&leaf).map(|r| r.cpu_us);
+        if let Some(entry) = shared.state().jobs.get_mut(id) {
+            entry.usage.observe_leaf_cpu(cpu.filter(|&us| us > 0));
         }
         c.release_job(id);
     }
@@ -2456,15 +2561,17 @@ async fn launch(shared: &Arc<Shared>, id: &str, mut spec: ExecSpec) -> Option<La
 
 /// Kills what is left of a job once it ended (ADR-0028): every process still
 /// in its leaf and every process seen outside it that is still alive.
-fn kill_leftovers(shared: &Shared, c: &Containment, id: &str) {
-    let known = shared
-        .state()
-        .jobs
-        .get(id)
-        .map_or_default(|e| e.telemetry.known_escapees());
+fn kill_leftovers(shared: &Shared, id: &str) {
+    let Some(c) = shared.containment.as_ref() else {
+        return;
+    };
+    let (known, since) = shared.state().jobs.get(id).map_or_default(|e| {
+        let since = e.process.as_ref().and_then(|p| p.proc_start_ticks);
+        (e.telemetry.known_escapees(), since)
+    });
     let leaf = c.tree().layout.jobs_dir().join(id);
     let (signalled, leaf_killed) =
-        telemetry::kill_leftovers(&shared.config.proc_root, &leaf, &known);
+        telemetry::kill_leftovers(&shared.config.proc_root, &leaf, since, &known);
     if signalled > 0 || leaf_killed {
         tracing::info!(
             job = %id,
@@ -2478,22 +2585,23 @@ fn kill_leftovers(shared: &Shared, c: &Containment, id: &str) {
 /// The `cg-exec` argv prefix of a job: placed in its leaf when containment
 /// is running, only raising the `oom_score_adj` when it is configured but
 /// the machine does not allow it (no cgroup v2, no user manager), empty
-/// with `[containment] enabled = false`.
-fn job_wrapper(shared: &Shared, id: &str) -> Vec<std::ffi::OsString> {
+/// with `[containment] enabled = false`. The second value is the leaf.
+fn job_wrapper(shared: &Shared, id: &str) -> (Vec<std::ffi::OsString>, Option<PathBuf>) {
     if let Some(c) = &shared.containment {
         let prefix = c.job_prefix(id);
         if !prefix.is_empty() {
-            return prefix;
+            return (prefix, Some(c.tree().layout.jobs_dir().join(id)));
         }
     }
-    match &shared.config.containment {
+    let prefix = match &shared.config.containment {
         Some(setup) => containment::cg_exec_prefix(
             &setup.exe,
             std::ffi::OsStr::new(containment::NO_LEAF),
             shared.config.user.containment.gates_oom_score_adj.resolve(),
         ),
         None => Vec::new(),
-    }
+    };
+    (prefix, None)
 }
 
 /// Reads the ended job's leaf (still there), records the kills it holds and
@@ -2579,7 +2687,7 @@ async fn launch_placed(shared: &Shared, id: &str, spec: ExecSpec) -> Option<Fini
     let info = running.info().clone();
     let handle = running.handle();
     if let Some(r) = &shared.reaper {
-        r.track(info.pgid, info.proc_start_ticks);
+        r.track(handle.unit());
     }
     shared.store("recording the start", |s| {
         s.mark_started(
@@ -2621,7 +2729,7 @@ async fn launch_placed(shared: &Shared, id: &str, spec: ExecSpec) -> Option<Fini
         handle.cancel();
         let _ = running.wait().await;
         if let Some(r) = &shared.reaper {
-            r.untrack(info.pgid);
+            r.untrack(handle.unit());
         }
         return None;
     };
@@ -2642,7 +2750,15 @@ async fn launch_placed(shared: &Shared, id: &str, spec: ExecSpec) -> Option<Fini
         }
     };
     if let Some(r) = &shared.reaper {
-        r.untrack(info.pgid);
+        r.untrack(handle.unit());
+    }
+    if let Some(entry) = shared.state().jobs.get_mut(id) {
+        entry
+            .usage
+            .seal(finished.leader_cpu_us, duration_ms(finished.duration));
+    }
+    if let Some(text) = &finished.leftover {
+        tracing::warn!(job = %id, name = %name, "{text}");
     }
     Some(finished)
 }
@@ -2681,6 +2797,9 @@ async fn start_exec(shared: Arc<Shared>, id: String, request: Arc<ExecRequest>) 
         ionice: shared.config.ionice,
         log_path: shared.config.logs_dir.join(format!("{id}.exec")),
         wrapper: Vec::new(),
+        leaf: None,
+        end_escaped: true,
+        drain: executor::DrainLimits::default(),
     };
     let Some(Launched {
         finished,
@@ -2693,6 +2812,7 @@ async fn start_exec(shared: Arc<Shared>, id: String, request: Arc<ExecRequest>) 
     let mut outcome = Outcome {
         duration_ms: duration_ms(finished.duration),
         log_path: Some(finished.log_path.clone()),
+        leftover: finished.leftover.clone(),
         ..Outcome::default()
     };
     (outcome.status, outcome.message) = match finished.status {
@@ -2944,6 +3064,7 @@ async fn conclude(
             .map(|e| format!("{e}; the output was kept in memory for the tail only")),
         killed_by,
         memory_peak_bytes,
+        leftover: finished.leftover.clone(),
         ..Outcome::default()
     };
     // Queue-only gates (`no_marker`) never write a marker or a miss record.
@@ -4298,10 +4419,10 @@ fn forward_signal(shared: &Arc<Shared>, job_id: &str, signal: ExecSignal) -> Sig
         let alone = st.sched.subscribers(job_id) == Some(1);
         st.jobs
             .get(job_id)
-            .and_then(|e| e.process.clone())
+            .and_then(|e| Some((e.process.clone()?, e.handle.clone()?)))
             .filter(|_| alone && st.sched.is_running(job_id))
     };
-    let Some(info) = target else {
+    let Some((info, handle)) = target else {
         detach(shared, job_id);
         return SignalAction::Detached;
     };
@@ -4310,35 +4431,33 @@ fn forward_signal(shared: &Arc<Shared>, job_id: &str, signal: ExecSignal) -> Sig
         return SignalAction::Detached;
     };
     tracing::info!(job = %job_id, ?signal, pgid = info.pgid, "forwarding a signal");
-    executor::kill_group(info.pgid, sig);
+    handle.signal(sig);
     let shared = Arc::clone(shared);
     let job_id = job_id.to_owned();
     tokio::spawn(async move {
         let deadline = Instant::now() + executor::KILL_GRACE + SIGNAL_ESCALATE_AFTER;
         loop {
             sleep(Duration::from_millis(50)).await;
-            let handle = {
-                let st = shared.state();
-                match st.jobs.get(&job_id) {
-                    Some(e) if e.process.as_ref().is_some_and(|p| p.pid == info.pid) => {
-                        e.handle.clone()
-                    }
-                    _ => return,
-                }
-            };
+            let running = shared
+                .state()
+                .jobs
+                .get(&job_id)
+                .and_then(|e| e.process.as_ref().map(|p| p.pid));
+            if running != Some(info.pid) {
+                return;
+            }
             let reused = info.proc_start_ticks.is_some()
                 && !executor::process_matches(info.pid, info.proc_start_ticks);
             if reused || process_is_gone(info.pid) {
                 // The leader is gone: kill whatever it left behind (background
-                // children that ignore SIGINT and hold the output pipes).
-                executor::kill_group(info.pgid, nix::sys::signal::Signal::SIGKILL);
+                // children that ignore SIGINT and hold the output pipes), in
+                // its group or out of it.
+                handle.cut_output();
                 return;
             }
             if Instant::now() >= deadline {
                 tracing::info!(job = %job_id, "still running after a forwarded signal; terminating");
-                if let Some(h) = handle {
-                    h.cancel();
-                }
+                handle.cancel();
                 return;
             }
         }

@@ -5,6 +5,10 @@
 //! `sluice-test-<pid>*` and stopped by `Drop`; only processes the test
 //! started are moved. Tests skip (printing why) when the host is not a full
 //! containment host (CI, containers, no user manager).
+#![allow(
+    clippy::disallowed_methods,
+    reason = "signals only processes the test started"
+)]
 #![allow(dead_code)]
 
 use std::fs;

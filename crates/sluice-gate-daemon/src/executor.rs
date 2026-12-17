@@ -12,29 +12,62 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
+use nix::sys::signal::Signal;
 use sluice_gate_core::logfile::{self, JobLog};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use crate::stall::{self, Readings, Sample};
+use crate::unit::{self, Holders, JobUnit, UnitSpec};
 use crate::{Error, Result};
 
 /// Grace period between SIGTERM and SIGKILL on timeout and cancel.
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a job stays open after its leader ended while a process it left
+/// behind holds its output (ADR-0031).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainLimits {
+    /// Longest wait when the leader failed: more output cannot change the
+    /// result.
+    pub failed: Duration,
+    /// After a success, the wait for a process that shows no activity.
+    pub quiet: Duration,
+    /// After a success, the longest wait for one that is still working.
+    pub working: Duration,
+    /// How often its activity is read.
+    pub poll: Duration,
+}
+
+impl Default for DrainLimits {
+    fn default() -> Self {
+        Self {
+            failed: Duration::from_secs(5),
+            quiet: Duration::from_secs(5),
+            working: Duration::from_secs(30),
+            poll: Duration::from_secs(1),
+        }
+    }
+}
+
+/// Grace between SIGTERM and SIGKILL for what a command that has ended left
+/// behind.
+pub const RELEASE_GRACE: Duration = Duration::from_secs(2);
+
+/// How long the output already written gets to be copied once nothing of
+/// the job should hold the pipes any more.
+pub const PUMP_FLUSH: Duration = Duration::from_secs(2);
+
 /// Size of the chunks read from the child's pipes.
 const CHUNK: usize = 8 * 1024;
-
-/// Polling interval while waiting for a process group to disappear.
-const POLL: Duration = Duration::from_millis(20);
 
 /// Framed output spool of `sluice exec` jobs.
 ///
@@ -159,6 +192,13 @@ pub struct ExecSpec {
     /// job's cgroup and `exec`s the rest, so the pid, the process group and
     /// `proc_start_ticks` stay those of the job. Empty: no placement.
     pub wrapper: Vec<std::ffi::OsString>,
+    /// The cgroup leaf `wrapper` moves the job into.
+    pub leaf: Option<PathBuf>,
+    /// Also end processes that hold the job's output from outside its leaf
+    /// (`[containment] reclaim_escaped`).
+    pub end_escaped: bool,
+    /// Wait for the output after the leader ended.
+    pub drain: DrainLimits,
 }
 
 /// I/O scheduling priority for `ionice`.
@@ -217,6 +257,12 @@ pub struct Finished {
     /// Why the log file could not be created; the output was then kept in
     /// memory (the last [`logfile::MEMORY_LOG_CAP`] bytes) for the tail.
     pub log_error: Option<String>,
+    /// What had to be stopped because it held the output after the leader
+    /// ended, in words; `None` when the output ended by itself.
+    pub leftover: Option<String>,
+    /// CPU time of the job's leaf when the leader ended, microseconds
+    /// (`None` without a leaf).
+    pub leader_cpu_us: Option<u64>,
     /// The in-memory output when the log file could not be created.
     memory: Option<Vec<u8>>,
 }
@@ -250,13 +296,35 @@ pub struct ProcessInfo {
 #[derive(Debug, Clone)]
 pub struct RunningHandle {
     cancel: Arc<Notify>,
+    /// The output is no longer worth waiting for.
+    cut: Arc<Notify>,
     bytes: Arc<AtomicU64>,
+    unit: Arc<JobUnit>,
 }
 
 impl RunningHandle {
     /// Requests the kill sequence; `wait` then resolves with [`ExecStatus::Killed`].
     pub fn cancel(&self) {
         self.cancel.notify_one();
+    }
+
+    /// The processes of the job.
+    #[must_use]
+    pub fn unit(&self) -> &JobUnit {
+        &self.unit
+    }
+
+    /// Sends `signal` to the job's process group.
+    pub fn signal(&self, signal: Signal) {
+        self.unit.signal_group(signal);
+    }
+
+    /// The leader is gone after a signal from the user: kills the rest of
+    /// its group and ends whatever holds the output, without waiting for it
+    /// to finish. The job keeps the leader's status.
+    pub fn cut_output(&self) {
+        self.unit.signal_group(Signal::SIGKILL);
+        self.cut.notify_one();
     }
 
     /// Bytes written to the log so far.
@@ -282,6 +350,77 @@ pub struct Running {
     /// to the leader from `wait`, as before the wrapper existed.
     fallback_nice: u8,
     fallback_ionice: Option<IoPriority>,
+    drain: DrainLimits,
+}
+
+/// Decides how long a job whose leader has ended waits for its output.
+#[derive(Debug)]
+pub struct DrainWatch {
+    limits: DrainLimits,
+    failed: bool,
+    start: Instant,
+    active_at: Instant,
+    last: Option<Sample>,
+    bytes: u64,
+}
+
+impl DrainWatch {
+    /// Starts when the leader has just ended, with `bytes` of output so far.
+    #[must_use]
+    pub fn new(limits: DrainLimits, failed: bool, bytes: u64) -> Self {
+        let now = Instant::now();
+        Self {
+            limits,
+            failed,
+            start: now,
+            active_at: now,
+            last: None,
+            bytes,
+        }
+    }
+
+    /// Adds a reading, one every [`DrainLimits::poll`]; `Some` when the wait
+    /// is over.
+    pub fn observe(&mut self, readings: Option<Readings>, bytes: u64) -> Option<Cut> {
+        let sample = readings.map(|readings| Sample {
+            at: stall::mono_ms(),
+            readings,
+            log_bytes: bytes,
+        });
+        let moved = match (&self.last, &sample) {
+            (Some(prev), Some(cur)) => !stall::moved(prev, cur).is_empty(),
+            _ => false,
+        };
+        if moved || bytes > self.bytes {
+            self.active_at = Instant::now();
+        }
+        self.bytes = bytes;
+        self.last = sample;
+        let quiet = self.active_at.elapsed();
+        let most = if self.failed {
+            self.limits.failed
+        } else {
+            self.limits.working
+        };
+        let over = self.start.elapsed() >= most || (!self.failed && quiet >= self.limits.quiet);
+        over.then(|| Cut::Limit {
+            working: self.active_at > self.start && quiet < self.limits.poll * 2,
+        })
+    }
+}
+
+/// Why a job stopped waiting for its output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    /// A [`DrainLimits`] ran out; whether what is left was still working.
+    Limit {
+        /// It was.
+        working: bool,
+    },
+    /// The job's own timeout.
+    Deadline,
+    /// Cancelled, or cut by a signal from the user.
+    Asked,
 }
 
 impl Running {
@@ -295,7 +434,7 @@ impl Running {
         self.handle.log_bytes()
     }
 
-    /// Requests the kill sequence (SIGTERM to the group, 5 s grace, SIGKILL);
+    /// Requests the kill sequence (SIGTERM, 5 s grace, SIGKILL; [`JobUnit`]);
     /// `wait` then resolves with [`ExecStatus::Killed`].
     pub fn cancel(&self) {
         self.handle.cancel();
@@ -306,11 +445,43 @@ impl Running {
         self.handle.clone()
     }
 
+    /// Waits for the end of the output after the leader ended by itself.
+    /// `None` when it ended; otherwise why the wait was given up.
+    async fn drain(
+        &self,
+        pumps: &mut Pin<&mut impl Future<Output = ()>>,
+        failed: bool,
+        deadline: tokio::time::Instant,
+    ) -> Option<Cut> {
+        let poll = self.drain.poll;
+        let mut watch = DrainWatch::new(self.drain, failed, self.handle.log_bytes());
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut *pumps => return None,
+                () = self.handle.cancel.notified() => return Some(Cut::Asked),
+                () = self.handle.cut.notified() => return Some(Cut::Asked),
+                () = tokio::time::sleep_until(deadline) => return Some(Cut::Deadline),
+                _ = tick.tick() => {}
+            }
+            let unit = Arc::clone(&self.handle.unit);
+            let readings = unit::blocking(move || unit::readings(&unit))
+                .await
+                .flatten();
+            if let Some(cut) = watch.observe(readings, self.handle.log_bytes()) {
+                return Some(cut);
+            }
+        }
+    }
+
     /// Waits for the process to exit (or the timeout/cancel sequence to
     /// complete) and for both output pumps to finish, writes the footer and
-    /// returns the result.
+    /// returns the result. Once the leader has ended every wait is bounded:
+    /// a process that keeps the output open never keeps the job
+    /// ([`DrainLimits`]).
     pub async fn wait(mut self) -> Finished {
-        let pgid = self.info.pgid;
         // Priorities normally come from the `nice`/`ionice` wrappers the job
         // was started through. Only a half whose tool is missing is applied
         // here, not in `spawn`: the caller registers the group with the gate
@@ -332,8 +503,12 @@ impl Running {
             () = tokio::time::sleep_until(deadline) => (None, Some(ExecStatus::Timeout)),
             () = cancel.notified() => (None, Some(ExecStatus::Killed)),
         };
+        let leader_cpu_us = unit::cpu_us(&self.handle.unit);
         let exit = if forced.is_some() {
-            let ((), status) = tokio::join!(terminate_group(pgid, KILL_GRACE), self.child.wait());
+            let ((), status) = tokio::join!(
+                unit::terminate(&self.handle.unit, KILL_GRACE),
+                self.child.wait()
+            );
             status.ok()
         } else {
             exit
@@ -341,23 +516,34 @@ impl Running {
         let duration = self.started.elapsed();
 
         // The leader is gone; output may still be buffered or held by
-        // background processes of the group. Keep honouring the deadline and
-        // cancel so a lingering grandchild cannot hang the run forever.
+        // processes it left behind.
+        let aborts: Vec<_> = self.pumps.iter().map(JoinHandle::abort_handle).collect();
         let mut pumps = std::pin::pin!(join_all(std::mem::take(&mut self.pumps)));
-        if forced.is_some() {
-            pumps.await;
+        let mut leftover = None;
+        let failed = !exit.is_some_and(|s| s.success());
+        let ended = if forced.is_some() {
+            false
         } else {
-            tokio::select! {
-                () = &mut pumps => {}
-                () = tokio::time::sleep_until(deadline) => {
-                    kill_group(pgid, Signal::SIGKILL);
-                    pumps.await;
-                }
-                () = cancel.notified() => {
-                    kill_group(pgid, Signal::SIGKILL);
-                    pumps.await;
+            match self.drain(&mut pumps, failed, deadline).await {
+                None => true,
+                Some(cut) => {
+                    let waited = self.started.elapsed().saturating_sub(duration);
+                    // Told to end first: it may have something to clean up.
+                    let who = unit::release_output(&self.handle.unit, RELEASE_GRACE).await;
+                    leftover = leftover_text(&cut, &who, failed, waited);
+                    false
                 }
             }
+        };
+        if !ended && tokio::time::timeout(PUMP_FLUSH, &mut pumps).await.is_err() {
+            // Held from outside the job's reach: stop reading. A pump only
+            // stops between two writes, so no record is torn.
+            tracing::warn!(
+                pid = self.info.pid,
+                "the job's output is still open after the job was ended; not waiting for it"
+            );
+            aborts.iter().for_each(tokio::task::AbortHandle::abort);
+            pumps.await;
         }
 
         let status = forced.unwrap_or_else(|| exit_status(exit));
@@ -370,6 +556,10 @@ impl Running {
                 ExecStatus::Killed => " (killed)",
                 ExecStatus::Exited(_) | ExecStatus::Signaled(_) => "",
             };
+            if let Some(text) = &leftover {
+                let note = format!("\n# sluice: {text}\n");
+                write_log(&self.log, &self.handle.bytes, note.as_bytes());
+            }
             let footer = format!(
                 "\n# exit: {code} after {:.1}s{suffix}\n",
                 duration.as_secs_f64()
@@ -387,8 +577,41 @@ impl Running {
             log_bytes: self.handle.log_bytes(),
             log_path: self.log_path,
             log_error: self.log_error,
+            leftover,
+            leader_cpu_us,
             memory,
         }
+    }
+}
+
+/// What to tell about processes that were stopped because they held the
+/// output; `None` when the user asked for it.
+#[must_use]
+pub fn leftover_text(cut: &Cut, who: &Holders, failed: bool, waited: Duration) -> Option<String> {
+    if who.ended.is_empty() {
+        let who = if who.left.is_empty() {
+            "a process outside the job's reach".to_owned()
+        } else {
+            who.left.join(", ")
+        };
+        return (!matches!(cut, Cut::Asked)).then(|| {
+            format!("{who} still holds the output; left running, its output is no longer read")
+        });
+    }
+    let who = who.ended.join(", ");
+    let secs = waited.as_secs_f64();
+    let held = format!("{who} still held the output {secs:.0}s after the command ended");
+    match cut {
+        Cut::Asked => None,
+        Cut::Deadline => Some(format!("{held}; stopped at the timeout")),
+        Cut::Limit { .. } if failed => Some(format!(
+            "{held}; stopped, because the command had already failed"
+        )),
+        Cut::Limit { working: true } => Some(format!(
+            "{held} and was still working; stopped. If that work matters, make the command \
+             wait for it"
+        )),
+        Cut::Limit { working: false } => Some(format!("{held} and was idle; stopped")),
     }
 }
 
@@ -460,6 +683,7 @@ pub async fn spawn(spec: ExecSpec) -> Result<Running> {
     let log = Arc::new(Mutex::new(log));
     let bytes = Arc::new(AtomicU64::new(0));
     let (mut command, fallback_nice, fallback_ionice) = command(&spec, &log, &bytes);
+    let spawned_at = unit::boot_ticks();
     let mut child = command
         .current_dir(&spec.cwd)
         .env_clear()
@@ -488,6 +712,8 @@ pub async fn spawn(spec: ExecSpec) -> Result<Running> {
     let group = i32::try_from(pid).unwrap_or(i32::MAX);
     let proc_start_ticks = proc_start_ticks(pid);
 
+    let unit = Arc::new(unit_of(&child, pid, proc_start_ticks, spawned_at, &spec));
+
     let framed = |stream: u8| (spec.sink == Sink::Spool).then_some(stream);
     let mut pumps = Vec::with_capacity(2);
     if let Some(out) = child.stdout.take() {
@@ -512,7 +738,9 @@ pub async fn spawn(spec: ExecSpec) -> Result<Running> {
         pumps,
         handle: RunningHandle {
             cancel: Arc::new(Notify::new()),
+            cut: Arc::new(Notify::new()),
             bytes,
+            unit,
         },
         info: ProcessInfo {
             pid,
@@ -528,6 +756,28 @@ pub async fn spawn(spec: ExecSpec) -> Result<Running> {
         timeout: spec.timeout,
         fallback_nice,
         fallback_ionice,
+        drain: spec.drain,
+    })
+}
+
+/// The unit of the job `child` leads (its pipes not taken yet).
+fn unit_of(
+    child: &Child,
+    leader: u32,
+    leader_ticks: Option<u64>,
+    spawned_at: Option<u64>,
+    spec: &ExecSpec,
+) -> JobUnit {
+    let out = child.stdout.as_ref().and_then(unit::pipe_inode);
+    let err = child.stderr.as_ref().and_then(unit::pipe_inode);
+    JobUnit::new(&UnitSpec {
+        leader,
+        leader_ticks,
+        spawned_at,
+        shares_group: false,
+        leaf: spec.leaf.as_deref(),
+        pipes: out.into_iter().chain(err).collect(),
+        end_escaped: spec.end_escaped,
     })
 }
 
@@ -715,98 +965,6 @@ async fn pump<R: AsyncRead + Unpin>(
     }
 }
 
-/// Sends `signal` to the whole process group `pgid`. Errors (typically
-/// `ESRCH`, the group is gone) are ignored.
-pub fn kill_group(pgid: i32, signal: Signal) {
-    if pgid > 1 {
-        let _ = killpg(Pid::from_raw(pgid), signal);
-    }
-}
-
-/// True while at least one process (zombies included) belongs to `pgid`.
-fn group_alive(pgid: i32) -> bool {
-    pgid > 1 && killpg(Pid::from_raw(pgid), None).is_ok()
-}
-
-/// Sends SIGTERM to the group, then SIGKILL after `grace` unless the group
-/// is gone sooner. Used on timeout, cancel and orphan reconciliation.
-pub async fn terminate_group(pgid: i32, grace: Duration) {
-    if !group_alive(pgid) {
-        return;
-    }
-    kill_group(pgid, Signal::SIGTERM);
-    let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
-        if !group_alive(pgid) {
-            return;
-        }
-        tokio::time::sleep(POLL).await;
-    }
-    kill_group(pgid, Signal::SIGKILL);
-}
-
-/// True when the process group `pgid`, whose leader was recorded with start
-/// ticks `leader_ticks`, still holds processes of that run, so it may be
-/// killed: the leader itself is alive and [`process_matches`], or the leader
-/// is gone but members of the group remain (the kernel never hands out a pid
-/// number while it still names a live process group, so they can only be
-/// the run's descendants). A leader pid that now belongs to another process
-/// (pid reuse) is never matched. Used by the reaper and by the start-up
-/// reconciliation.
-pub fn group_is_ours(pgid: i32, leader_ticks: Option<u64>) -> bool {
-    let Ok(leader) = u32::try_from(pgid) else {
-        return false;
-    };
-    if pgid <= 1 || leader_ticks.is_none() {
-        return false;
-    }
-    match proc_start_ticks(leader) {
-        Some(ticks) => Some(ticks) == leader_ticks,
-        None => group_alive(pgid),
-    }
-}
-
-/// Sends SIGTERM to every group, then SIGKILL after `grace` to those still
-/// alive; blocking (the reaper process has no runtime).
-pub fn terminate_groups_blocking(pgids: &[i32], grace: Duration) {
-    let deadline = Instant::now() + grace;
-    terminate_groups_with(
-        pgids,
-        group_alive,
-        kill_group,
-        || Instant::now() < deadline,
-        || std::thread::sleep(POLL),
-    );
-}
-
-/// The sequence of [`terminate_groups_blocking`] over injected operations:
-/// SIGTERM to every group, then, while `waiting()` holds, drop each group
-/// the first time it is seen empty, and finally SIGKILL the groups never
-/// seen empty. A group seen empty is never signalled again: its id may
-/// already belong to an unrelated new group.
-pub fn terminate_groups_with(
-    pgids: &[i32],
-    mut alive: impl FnMut(i32) -> bool,
-    mut kill: impl FnMut(i32, Signal),
-    mut waiting: impl FnMut() -> bool,
-    mut pause: impl FnMut(),
-) {
-    for &pgid in pgids {
-        kill(pgid, Signal::SIGTERM);
-    }
-    let mut left: Vec<i32> = pgids.to_vec();
-    loop {
-        left.retain(|&p| alive(p));
-        if left.is_empty() || !waiting() {
-            break;
-        }
-        pause();
-    }
-    for pgid in left {
-        kill(pgid, Signal::SIGKILL);
-    }
-}
-
 /// True when `/proc/<pid>` exists and its start ticks equal `expected`
 /// (guard against pid reuse); false otherwise, including when `expected`
 /// is `None`.
@@ -852,45 +1010,12 @@ pub fn tail_lines(path: &Path, n: usize) -> Vec<String> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "ends processes the tests started"
+)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_group_seen_empty_is_never_signalled_again() {
-        use std::cell::RefCell;
-        // Group 10 is empty at the first check and "alive" again later (its
-        // id reused); group 20 never exits.
-        let checks = RefCell::new(Vec::new());
-        let kills = RefCell::new(Vec::new());
-        let mut rounds = 0;
-        terminate_groups_with(
-            &[10, 20],
-            |p| {
-                checks.borrow_mut().push(p);
-                let n = checks.borrow().iter().filter(|&&c| c == p).count();
-                p == 20 || n > 1
-            },
-            |p, sig| kills.borrow_mut().push((p, sig)),
-            || {
-                rounds += 1;
-                rounds <= 3
-            },
-            || {},
-        );
-        assert_eq!(
-            kills.into_inner(),
-            [
-                (10, Signal::SIGTERM),
-                (20, Signal::SIGTERM),
-                (20, Signal::SIGKILL)
-            ]
-        );
-        assert_eq!(
-            checks.into_inner().iter().filter(|&&p| p == 10).count(),
-            1,
-            "dropped at its first empty check"
-        );
-    }
 
     fn spec(dir: &Path, cmd: &str) -> ExecSpec {
         let mut env = BTreeMap::new();
@@ -916,6 +1041,9 @@ mod tests {
             }),
             log_path: dir.join("logs").join("j1.log"),
             wrapper: Vec::new(),
+            leaf: None,
+            end_escaped: true,
+            drain: DrainLimits::default(),
         }
     }
 
@@ -1142,5 +1270,249 @@ mod tests {
         let mut s = spec(dir.path(), "true");
         s.cwd = dir.path().join("does-not-exist");
         assert!(matches!(spawn(s).await, Err(Error::Io { .. })));
+    }
+
+    /// Pids of live `sleep <marker>` processes.
+    fn sleeps(marker: &str) -> Vec<u32> {
+        fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| {
+                fs::read(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|c| c == format!("sleep\0{marker}\0").as_bytes())
+            })
+            .collect()
+    }
+
+    /// A `sleep` argument no other test uses; every one ends by itself.
+    fn marker(n: u32) -> String {
+        format!("30.{}{n}", std::process::id())
+    }
+
+    async fn gone(marker: &str) -> bool {
+        for _ in 0..100 {
+            if sleeps(marker).is_empty() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    fn short() -> DrainLimits {
+        DrainLimits {
+            failed: Duration::from_millis(600),
+            quiet: Duration::from_millis(600),
+            working: Duration::from_secs(3),
+            poll: Duration::from_millis(200),
+        }
+    }
+
+    /// Issue #12: a process in a session of its own is out of reach of
+    /// `killpg` and kept the job for as long as it lived.
+    #[tokio::test]
+    async fn a_timeout_ends_a_process_that_left_the_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = marker(1);
+        let mut s = spec(dir.path(), &format!("setsid -w sleep {m}"));
+        s.timeout = Duration::from_millis(500);
+        let t = Instant::now();
+        let done = spawn(s).await.unwrap().wait().await;
+        assert_eq!(done.status, ExecStatus::Timeout);
+        // SIGTERM is enough: it was told, although its parent died first.
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        assert!(gone(&m).await);
+        assert!(read(&done.log_path).contains("(timed out)"));
+        assert_eq!(done.leftover, None);
+    }
+
+    #[tokio::test]
+    async fn a_process_that_left_the_group_and_ignores_sigterm_is_killed_after_the_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = marker(2);
+        let cmd = format!("setsid -w sh -c 'trap \"\" TERM; exec sleep {m}'");
+        let running = spawn(spec(dir.path(), &cmd)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        running.cancel();
+        let t = Instant::now();
+        let done = running.wait().await;
+        assert_eq!(done.status, ExecStatus::Killed);
+        let took = t.elapsed();
+        assert!(
+            took >= KILL_GRACE && took < KILL_GRACE + Duration::from_secs(3),
+            "{took:?}"
+        );
+        assert!(gone(&m).await);
+    }
+
+    /// The parent forwards the signal, as pnpm and npm do: the child in its
+    /// own group must hear it once, not once from each.
+    #[tokio::test]
+    async fn a_child_whose_parent_forwards_the_signal_hears_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("child.sh"),
+            "trap 'echo term >> heard' TERM\necho up > up\ni=0\n\
+             while [ $i -lt 15 ]; do sleep 0.1; i=$((i+1)); done\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("parent.sh"),
+            "setsid sh child.sh & c=$!\ntrap 'kill -TERM $c' TERM\n\
+             while kill -0 $c 2>/dev/null; do wait $c; done\n",
+        )
+        .unwrap();
+        let running = spawn(spec(dir.path(), "exec sh parent.sh")).await.unwrap();
+        for _ in 0..100 {
+            if dir.path().join("up").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        running.cancel();
+        let done = running.wait().await;
+        assert_eq!(done.status, ExecStatus::Killed);
+        assert_eq!(read(&dir.path().join("heard")), "term\n");
+    }
+
+    #[tokio::test]
+    async fn an_idle_leftover_is_stopped_and_named_and_the_result_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = marker(3);
+        let mut s = spec(dir.path(), &format!("setsid sleep {m} & echo done"));
+        s.drain = short();
+        let t = Instant::now();
+        let done = spawn(s).await.unwrap().wait().await;
+        assert_eq!(done.status, ExecStatus::Exited(0));
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        assert!(
+            done.duration < Duration::from_millis(600),
+            "the command's own time"
+        );
+        let text = done.leftover.clone().expect("reported");
+        assert!(
+            text.contains("sleep (pid ") && text.contains("was idle"),
+            "{text}"
+        );
+        assert!(gone(&m).await);
+        let log = read(&done.log_path);
+        assert!(log.contains(&format!("\n# sluice: {text}\n")), "{log}");
+        assert!(
+            log.trim_end()
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("# exit: 0 after ")
+        );
+    }
+
+    /// The case measured on real machines: one package's tests failed and
+    /// those of another kept the job for up to 227 s.
+    #[tokio::test]
+    async fn after_a_failure_even_a_working_leftover_is_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec(
+            dir.path(),
+            "setsid sh -c 'i=0; while [ $i -lt 100 ]; do echo tick; sleep 0.1; i=$((i+1)); done' & exit 3",
+        );
+        s.drain = short();
+        let t = Instant::now();
+        let done = spawn(s).await.unwrap().wait().await;
+        assert_eq!(done.status, ExecStatus::Exited(3));
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        assert!(done.leftover.unwrap().contains("had already failed"));
+    }
+
+    #[tokio::test]
+    async fn after_a_success_a_working_leftover_gets_to_finish_up_to_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = |n: u32| {
+            format!(
+                "setsid sh -c 'i=0; while [ $i -lt {n} ]; do echo tick $i; sleep 0.1; \
+                 i=$((i+1)); done' & exit 0"
+            )
+        };
+        // 1.5 s of work: longer than the quiet limit, and all of it is kept.
+        let mut s = spec(dir.path(), &work(15));
+        s.drain = short();
+        let done = spawn(s).await.unwrap().wait().await;
+        assert_eq!((done.status, done.leftover), (ExecStatus::Exited(0), None));
+        assert!(read(&done.log_path).contains("tick 14\n"));
+        // Endless work is stopped, and said to have been working.
+        let mut s = spec(dir.path(), &work(200));
+        s.drain = short();
+        let done = spawn(s).await.unwrap().wait().await;
+        assert_eq!(done.status, ExecStatus::Exited(0));
+        assert!(done.leftover.unwrap().contains("was still working"));
+    }
+
+    /// Without a cgroup, a background process that let go of the output is
+    /// none of the job's business, as before.
+    #[tokio::test]
+    async fn a_detached_process_that_released_the_output_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = marker(4);
+        let cmd = format!("setsid sleep {m} >/dev/null 2>&1 </dev/null & sleep 0.2");
+        let done = spawn(spec(dir.path(), &cmd)).await.unwrap().wait().await;
+        assert_eq!((done.status, done.leftover), (ExecStatus::Exited(0), None));
+        let left = sleeps(&m);
+        assert_eq!(left.len(), 1);
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(i32::try_from(left[0]).unwrap()),
+            Signal::SIGKILL,
+        );
+    }
+
+    /// What is stopped after the command ended may clean up first.
+    #[tokio::test]
+    async fn a_leftover_is_told_to_end_before_it_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("server.sh"),
+            "trap 'echo bye > cleaned; exit 0' TERM\nwhile :; do sleep 0.1; done\n",
+        )
+        .unwrap();
+        let mut s = spec(dir.path(), "setsid sh server.sh & sleep 0.3; exit 1");
+        s.drain = short();
+        let done = spawn(s).await.unwrap().wait().await;
+        assert_eq!(done.status, ExecStatus::Exited(1));
+        assert_eq!(read(&dir.path().join("cleaned")), "bye\n");
+    }
+
+    /// `[containment] reclaim_escaped = false`: what left the job is not
+    /// ended, and the job does not wait for it either.
+    #[tokio::test]
+    async fn with_the_switch_off_what_left_the_group_is_neither_ended_nor_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = marker(5);
+        for timeout in [None, Some(Duration::from_millis(400))] {
+            let cmd = if timeout.is_some() {
+                format!("setsid sleep {m} & sleep 30")
+            } else {
+                format!("setsid sleep {m} & exit 0")
+            };
+            let mut s = spec(dir.path(), &cmd);
+            s.drain = short();
+            s.end_escaped = false;
+            s.timeout = timeout.unwrap_or(s.timeout);
+            let t = Instant::now();
+            let done = spawn(s).await.unwrap().wait().await;
+            assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+            let left = sleeps(&m);
+            assert_eq!(left.len(), 1, "{:?}", done.status);
+            if timeout.is_none() {
+                assert_eq!(done.status, ExecStatus::Exited(0));
+                let text = done.leftover.unwrap();
+                assert!(text.contains("left running"), "{text}");
+            } else {
+                assert_eq!(done.status, ExecStatus::Timeout);
+            }
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(i32::try_from(left[0]).unwrap()),
+                Signal::SIGKILL,
+            );
+            assert!(gone(&m).await);
+        }
     }
 }

@@ -58,7 +58,7 @@ Status: implemented in Phase 2 (`sluice-gate-daemon`, CLI `daemon_cmd`, proto `c
 - **Idle:** never exits on its own in v1 (`daemon.idle_exit = 0s`, Q10).
 - **Restart reconciliation:** on start, rows in `jobs` with
   `state = 'running'` from another `daemon_instance` are orphans. For each,
-  `executor::group_is_ours(pgid, proc_start_ticks)` decides whether the
+  `JobUnit::is_left` (ADR-0031) decides whether the
   group still holds processes of that run: the leader `/proc/<pgid>`
   exists and its `starttime` (field 22 of `/proc/<pid>/stat`) equals the
   recorded `proc_start_ticks`, or the leader is gone but members of the
@@ -66,8 +66,9 @@ Status: implemented in Phase 2 (`sluice-gate-daemon`, CLI `daemon_cmd`, proto `c
   live process group, so those can only be the run's descendants; the
   first version only looked at the leader and missed this case). A live
   leader with another start time means the pid was reused: nothing is
-  signalled. Surviving groups are terminated together (SIGTERM, 5 s,
-  SIGKILL); then running rows are closed as `outcome = 'killed'` (they
+  signalled. Surviving groups are ended together (SIGTERM, 5 s,
+  SIGKILL), with what is left in the cgroup leaves of the same jobs (the
+  containment starts first); then running rows are closed as `outcome = 'killed'` (they
   count in `totals.runs`) and queued rows of other instances as `orphaned`
   (`Store::close_orphans`). Reconciliation is the safety net; the reaper
   below normally killed the groups seconds after the daemon died.
@@ -93,8 +94,9 @@ start may be hours away.
   (the s4 harness counts that tree as "processes the daemon is
   responsible for", and a reaper inside it survived a cancelled job by
   design). `DaemonConfig::reaper = None` (tests) disables it.
-- For every job it spawns the daemon writes `+ <pgid> <start ticks>` to
-  the pipe, and `- <pgid>` when the job ended. The write end exists only
+- For every job it spawns the daemon writes `+ ` and the job's unit
+  (`JobUnit::to_line`: leader, start ticks, output pipes, `reclaim_escaped`,
+  leaf) to the pipe, and `- <pid>` when the job ended. The write end exists only
   in the daemon (close-on-exec, never inherited by gates), so the kernel
   closes it when the daemon exits for any reason, SIGKILL and OOM
   included.
@@ -108,12 +110,11 @@ start may be hours away.
   gate behind (CI flake, see [[sluice/changes/ci-flakes.md]]). The window
   that remains is the few instructions between the fork and the pipe
   write.
-- On end of file the reaper SIGTERMs every registered group that
-  `group_is_ours`, waits up to `KILL_GRACE` (5 s), SIGKILLs the rest and
-  exits. While it waits (`executor::terminate_groups_blocking`, also used
-  by the daemon's own shutdown), a group is dropped the first time it is
-  seen empty and never signalled again: its pgid may already name an
-  unrelated new group (alpha review finding 8). After a clean stop the daemon closes the pipe, nothing is
+- On end of file the reaper ends every registered job of which anything is
+  left (`end_all_blocking`: SIGTERM, up to `KILL_GRACE` (5 s), SIGKILL; the
+  whole unit, ADR-0031) and exits. A group seen empty ends the job and is
+  never signalled again: its pgid may already name an unrelated new group
+  (alpha review finding 8). After a clean stop the daemon closes the pipe, nothing is
   registered and the reaper exits at once.
 - Clients waiting on a daemon that died get `sluice: error: the daemon died
   while running <gate>; it was killed` and exit 143 (`while <gate> was
@@ -152,7 +153,7 @@ reconciles it. If both the daemon and the reaper are SIGKILLed together
 
 **Known limitation (accepted, alpha review finding 13): the
 fork-to-registration window.** Between the fork in `executor::spawn` and
-the `+ <pgid>` line on the reaper pipe there are a few instructions (no
+the `+` line on the reaper pipe there are a few instructions (no
 await, no helper process) during which a SIGKILLed daemon leaves a gate
 the reaper never heard of. Closing it would need the registration before
 the fork (an unknown pgid) or a `pre_exec` hook (`unsafe`, forbidden).
@@ -197,7 +198,8 @@ finding 7).
   `outcome.signal`. Exec jobs never write markers or miss records and
   ignore `last_subscriber_gone = "finish"` (the last subscriber leaving
   kills them). A forwarded `signal` is sent to the group with `killpg`;
-  once the leader is gone the rest of the group is SIGKILLed, and after
+  once the leader is gone the rest of the group and what holds the output
+  are SIGKILLed, and after
   `KILL_GRACE` + 5 s with the leader alive the cancel sequence runs.
 - Record `pgid`, `proc_start_ticks` and `log_path` in SQLite right after
   the spawn (the output pumps are already running; a queued row has a null
@@ -250,9 +252,13 @@ finding 7).
   a start error.
 - Timeout: `gate.timeout` from the moment the process starts (queue wait
   excluded; `0` disables it). On expiry: `killpg(SIGTERM)`, 5 s grace,
-  `killpg(SIGKILL)`, outcome `timeout`. If the leader exits but a
-  grandchild keeps the pipes open, the same deadline applies to the pumps
-  and the group is SIGKILLed, so `wait` never hangs.
+  `killpg(SIGKILL)`, outcome `timeout`. Both signals reach the whole unit
+  of the job, not only its group ([[sluice/design/adr/0031-a-job-is-its-unit-not-its-process-group.md]],
+  `unit.rs`). If the leader exits but another process keeps the pipes open,
+  `DrainLimits` bound the wait (5 s after a failure or when it is idle, 30 s
+  while it works, the timeout at the latest), what holds them is SIGKILLed
+  and `Finished::leftover` says so; the pumps are dropped 2 s later at most,
+  so `wait` never hangs.
 - Cancel (last subscriber gone with `cancel`, `stop --force`): same kill
   sequence, outcome `killed`; the log footer says `(killed)`. Under
   `finish`, a job whose last subscriber left keeps running (or stays

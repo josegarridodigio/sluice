@@ -26,13 +26,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nix::sys::signal::{SigSet, Signal, killpg};
+use nix::sys::signal::{SigSet, Signal};
 use nix::sys::signalfd::SignalFd;
 use nix::unistd::{Pid, getpgrp, tcgetpgrp, tcsetpgrp};
 use sluice_gate_core::agent::{self, Caller};
 use sluice_gate_core::config::UserConfig;
 use sluice_gate_core::git::{self, EnvMap};
 use sluice_gate_core::mode::{CacheMode, cache_mode};
+use sluice_gate_core::unit::{self, JobUnit};
 use sluice_gate_core::{JOB_ENV_VAR, tree, which};
 use sluice_gate_daemon::executor::spool;
 use sluice_gate_proto::client::{self, ClientError, ExecConn, ExecControl};
@@ -610,6 +611,9 @@ fn memory_kill_headline(label: &str, secs: f64, job_id: &str) -> String {
 
 /// Maps the daemon's outcome to the exit code (and the few lines worth printing).
 fn report(job: &Job, job_id: &str, outcome: &Outcome, signo: i32) -> ExitCode {
+    if let Some(text) = &outcome.leftover {
+        eprintln!("sluice: warning: exec '{}': {text}", job.label);
+    }
     match outcome.status {
         OutcomeStatus::Pass | OutcomeStatus::Cached => ExitCode::SUCCESS,
         OutcomeStatus::Fail => match (outcome.signal, outcome.exit_code) {
@@ -662,8 +666,8 @@ fn report(job: &Job, job_id: &str, outcome: &Outcome, signo: i32) -> ExitCode {
 
 /// Runs the command here: budget slots of the `flock` semaphore, inherited
 /// stdio and environment, `SLUICE_JOB=inproc-<pid>`. The command leads its
-/// own process group, so a timeout and the forwarded signals reach every
-/// process it started (`killpg`), as on the daemon path. When this process
+/// own process group, which the forwarded signals reach; a timeout ends
+/// everything it started ([`JobUnit`]), as on the daemon path. When this process
 /// owns the terminal, the terminal is handed to the command's group for the
 /// run and taken back afterwards (what a shell does for a foreground job).
 fn in_process(job: &Job) -> ExitCode {
@@ -680,6 +684,7 @@ fn in_process(job: &Job) -> ExitCode {
         }
     };
     let name = &job.argv[0];
+    let spawned_at = unit::boot_ticks();
     let mut child = match Command::new(&job.program)
         .arg0(name)
         .args(&job.argv[1..])
@@ -695,18 +700,20 @@ fn in_process(job: &Job) -> ExitCode {
         }
     };
     let pgid = Pid::from_raw(i32::try_from(child.id()).unwrap_or(0));
-    let terminal = Terminal::hand_to(pgid);
+    let unit = Arc::new(JobUnit::of_child(&child, spawned_at, false, true));
+    let terminal = Terminal::hand_to(pgid, &unit);
     // Blocked only now: the child keeps a clean signal mask.
     let mask = forwarded_signals();
     if mask.thread_block().is_ok()
         && let Ok(fd) = SignalFd::new(&mask)
     {
+        let unit = Arc::clone(&unit);
         thread::spawn(move || {
             while let Ok(read) = fd.read_signal() {
                 if let Some(info) = read
                     && let Ok(sig) = Signal::try_from(i32::try_from(info.ssi_signo).unwrap_or(0))
                 {
-                    let _ = killpg(pgid, sig);
+                    unit.signal_group(sig);
                 }
             }
         });
@@ -727,13 +734,15 @@ fn in_process(job: &Job) -> ExitCode {
         thread::sleep(POLL_MIN);
     };
     let Some(status) = status else {
-        let _ = killpg(pgid, Signal::SIGTERM);
-        let _ = killpg(pgid, Signal::SIGCONT);
-        let grace = Instant::now() + KILL_GRACE;
-        while Instant::now() < grace && group_alive(pgid, &mut child) {
-            thread::sleep(POLL_MIN);
-        }
-        let _ = killpg(pgid, Signal::SIGKILL);
+        let mut continued = false;
+        unit.end_blocking(KILL_GRACE, true, || {
+            // A stopped process only acts on the SIGTERM once it goes on.
+            if !continued {
+                unit.signal_group(Signal::SIGCONT);
+                continued = true;
+            }
+            let _ = child.try_wait();
+        });
         let _ = child.wait();
         drop(terminal);
         eprintln!(
@@ -751,13 +760,6 @@ fn in_process(job: &Job) -> ExitCode {
     }
 }
 
-/// True while a process of the group `pgid` exists; the leader is reaped as
-/// soon as it exits (a zombie leader would keep the group alive).
-fn group_alive(pgid: Pid, leader: &mut std::process::Child) -> bool {
-    let _ = leader.try_wait();
-    killpg(pgid, None).is_ok()
-}
-
 /// The controlling terminal lent to the command's process group; given
 /// back to this process's group on drop.
 struct Terminal {
@@ -768,7 +770,7 @@ impl Terminal {
     /// Makes `pgid` the foreground group of the terminal on stdin when this
     /// process's group holds it now; `None` otherwise (no terminal, or a
     /// background run), and then nothing changes.
-    fn hand_to(pgid: Pid) -> Option<Self> {
+    fn hand_to(pgid: Pid, unit: &JobUnit) -> Option<Self> {
         let stdin = std::io::stdin();
         let own = getpgrp();
         if tcgetpgrp(&stdin).ok()? != own {
@@ -777,7 +779,7 @@ impl Terminal {
         let ok = with_sigttou_blocked(|| tcsetpgrp(&stdin, pgid).is_ok());
         // A read of the terminal before the hand-over stopped the command
         // (SIGTTIN): let it go on.
-        let _ = killpg(pgid, Signal::SIGCONT);
+        unit.signal_group(Signal::SIGCONT);
         ok.then_some(Self { own })
     }
 }

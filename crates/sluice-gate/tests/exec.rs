@@ -3,6 +3,10 @@
 //!
 //! Every test writes a user config with PSI admission off, so pressure from
 //! other work on the machine cannot hold jobs back, and an explicit budget.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "signals only processes the test started"
+)]
 
 mod common;
 
@@ -865,4 +869,31 @@ fn an_in_process_forwarded_signal_reaches_the_whole_group() {
     let out = wait_output(child);
     assert_eq!(out.status.code(), Some(143), "{out:?}");
     wait_for("the background child to die", WAIT, || !alive(bg));
+}
+
+/// Issue #12 without a daemon: the timeout also ends what moved to a session
+/// of its own.
+#[test]
+fn an_in_process_timeout_ends_what_left_the_group() {
+    let sb = sandbox(2, "");
+    let pidf = sb.root.path().join("bg.pid");
+    let script = format!(
+        "setsid -w sh -c 'echo $$ > {}; exec sleep 30' >/dev/null 2>&1; true",
+        pidf.display()
+    );
+    let child = StdCommand::new(Sandbox::binary())
+        .args(["exec", "--timeout", "1s", "--", "sh", "-c", &script])
+        .current_dir(&sb.repo)
+        .env_clear()
+        .envs(sb.env())
+        .env("SLUICE_DISABLE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let bg = read_pid(&pidf);
+    let out = wait_output(child);
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    wait_for("the process in its own session to die", WAIT, || !alive(bg));
 }
