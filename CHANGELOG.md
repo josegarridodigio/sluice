@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+### Fixed
+
+## [0.13.0] - 2026-12-17
+
+### Changed
+
 - **A job no longer waits long for what its command left running** (ADR-0031). When a
   process still holds the output after the command ended, the job ends after 5 s if the
   command failed or if that process is idle, and after 30 s at most if it is still working.
@@ -893,7 +899,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PSI thresholds must be percentages (rejected at config load otherwise).
 - Findings of the Phase 1, 2, 3 and 4 reconciliation passes.
 
-[Unreleased]: https://github.com/josegarridodigio/sluice/compare/v0.12.2...HEAD
+[Unreleased]: https://github.com/josegarridodigio/sluice/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/josegarridodigio/sluice/compare/v0.12.2...v0.13.0
 [0.12.2]: https://github.com/josegarridodigio/sluice/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/josegarridodigio/sluice/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/josegarridodigio/sluice/compare/v0.11.0...v0.12.0
