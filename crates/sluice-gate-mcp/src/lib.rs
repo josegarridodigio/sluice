@@ -879,6 +879,10 @@ fn outcome_line(
         }
         _ => line,
     };
+    let line = match &outcome.leftover {
+        Some(text) => format!("{line} [warning: {text}]"),
+        None => line,
+    };
     let failed_with_log = matches!(
         status,
         GateStatus::Fail | GateStatus::Timeout | GateStatus::Killed

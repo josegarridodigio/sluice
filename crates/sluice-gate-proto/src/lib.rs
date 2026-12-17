@@ -721,6 +721,10 @@ pub struct Outcome {
     /// in bytes, when it was read; omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_peak_bytes: Option<u64>,
+    /// What the job left running with its output open after its command
+    /// ended, and that Sluice stopped, in words; omitted when nothing was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leftover: Option<String>,
 }
 
 impl Outcome {

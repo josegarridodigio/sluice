@@ -826,3 +826,82 @@ fn with_reclaim_off_an_escapee_is_only_reported() {
     );
     // The drop guard stops the test slice, the escapee's scope with it.
 }
+
+/// Issue #12: what a gate runs in a session of its own (`setsid`; pnpm 12
+/// does it with a process group for every script) is measured and ends with
+/// the job. One core busy for 2 s is the only load of this file.
+#[test]
+fn a_job_that_leaves_its_process_group_is_measured_and_ended() {
+    let held = format!("{}.737", 60 + std::process::id() % 97);
+    let quiet = format!("{}.739", 60 + std::process::id() % 97);
+    let config = format!(
+        r#"
+[gates.burn]
+cmd = "setsid -w timeout 2 sh -c 'while :; do :; done'; true"
+
+[gates.hold]
+cmd = "setsid sh -c 'trap \"\" TERM; exec sleep {quiet}' </dev/null >/dev/null 2>&1 & exec setsid -w sleep {held}"
+timeout = "1s"
+
+[gates.leave]
+cmd = "setsid sleep {held} & true"
+"#
+    );
+    let Some(stack) = Stack::new("unit", &config, true) else {
+        return;
+    };
+    stack.start_daemon();
+
+    let out = stack.run(&["run", "burn"]);
+    assert!(out.status.success(), "{out:?}\n{}", stack.daemon_log());
+    let db = rusqlite::Connection::open_with_flags(
+        stack.sb.home.join("state/sluice/sluice.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (cpu_ms, demand, exact): (i64, i64, bool) = db
+        .query_row(
+            "SELECT cpu_ms, demand_milli, exact FROM gate_stats JOIN gate_cpu_audit \
+             USING (job_id) WHERE gate = 'burn'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    // Half of it at least: the machine may be busy with other things.
+    assert!(
+        cpu_ms >= 1_000 && demand >= 500 && exact,
+        "cpu {cpu_ms} ms, demand {demand}, exact {exact}"
+    );
+
+    // Past its timeout nothing of the job is left: neither the process that
+    // holds the output nor the one that let go of it and ignores SIGTERM.
+    let start = Instant::now();
+    let out = stack.run(&["run", "hold"]);
+    let took = start.elapsed();
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(
+        took < Duration::from_secs(15),
+        "{took:?}\n{}",
+        stack.daemon_log()
+    );
+    for marker in [&held, &quiet] {
+        assert!(
+            wait_for(Duration::from_secs(2), || marked_sleeps(marker).is_empty()),
+            "left: {:?}\n{}",
+            marked_sleeps(marker),
+            stack.daemon_log()
+        );
+    }
+
+    // A pass that leaves something idle behind: the result stays, the user
+    // is told, and the job does not wait for its timeout.
+    let start = Instant::now();
+    let out = stack.run(&["run", "leave"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{out:?}");
+    assert!(err.contains("warning: leave: sleep (pid "), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(15));
+    assert!(wait_for(Duration::from_secs(2), || {
+        marked_sleeps(&held).is_empty()
+    }));
+}

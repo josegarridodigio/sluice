@@ -37,7 +37,7 @@ pub struct Migration {
 pub const CONTAINMENT_TABLE: &str = "containment_schema";
 
 /// `containment_schema` version this build reads and writes.
-pub const CONTAINMENT_SCHEMA_VERSION: u32 = 5;
+pub const CONTAINMENT_SCHEMA_VERSION: u32 = 6;
 
 /// Migration 0 -> 1 of the containment group: the `interventions` table
 /// (kills by the kernel OOM killer or `systemd-oomd` on Sluice's cgroups).
@@ -103,6 +103,15 @@ CREATE TABLE job_memory_pressure (
 CREATE INDEX job_memory_pressure_time ON job_memory_pressure(finished_at);
 ";
 
+/// Migration 5 -> 6 of the containment group (ADR-0031): `gate_cpu_audit`,
+/// where the CPU of each `gate_stats` row came from. A row without one was
+/// written by a release that only measured the job's process group. A table
+/// of its own for the reason of `gate_memory`.
+const CONTAINMENT_6: &str = "
+CREATE TABLE IF NOT EXISTS gate_cpu_audit (
+  job_id TEXT PRIMARY KEY, exact INTEGER NOT NULL, sampled_ms INTEGER NOT NULL);
+";
+
 /// The `containment_schema` migrations, in order.
 pub const CONTAINMENT_MIGRATIONS: &[Migration] = &[
     Migration {
@@ -129,6 +138,11 @@ pub const CONTAINMENT_MIGRATIONS: &[Migration] = &[
         version: 5,
         name: "job memory pressure telemetry",
         sql: CONTAINMENT_5,
+    },
+    Migration {
+        version: 6,
+        name: "source of the gate CPU statistics",
+        sql: CONTAINMENT_6,
     },
 ];
 

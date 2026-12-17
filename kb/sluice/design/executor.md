@@ -197,7 +197,8 @@ finding 7).
   `outcome.signal`. Exec jobs never write markers or miss records and
   ignore `last_subscriber_gone = "finish"` (the last subscriber leaving
   kills them). A forwarded `signal` is sent to the group with `killpg`;
-  once the leader is gone the rest of the group is SIGKILLed, and after
+  once the leader is gone the rest of the group and what holds the output
+  are SIGKILLed, and after
   `KILL_GRACE` + 5 s with the leader alive the cancel sequence runs.
 - Record `pgid`, `proc_start_ticks` and `log_path` in SQLite right after
   the spawn (the output pumps are already running; a queued row has a null
@@ -250,9 +251,13 @@ finding 7).
   a start error.
 - Timeout: `gate.timeout` from the moment the process starts (queue wait
   excluded; `0` disables it). On expiry: `killpg(SIGTERM)`, 5 s grace,
-  `killpg(SIGKILL)`, outcome `timeout`. If the leader exits but a
-  grandchild keeps the pipes open, the same deadline applies to the pumps
-  and the group is SIGKILLed, so `wait` never hangs.
+  `killpg(SIGKILL)`, outcome `timeout`. Both signals reach the whole unit
+  of the job, not only its group ([[sluice/design/adr/0031-a-job-is-its-unit-not-its-process-group.md]],
+  `unit.rs`). If the leader exits but another process keeps the pipes open,
+  `DrainLimits` bound the wait (5 s after a failure or when it is idle, 30 s
+  while it works, the timeout at the latest), what holds them is SIGKILLed
+  and `Finished::leftover` says so; the pumps are dropped 2 s later at most,
+  so `wait` never hangs.
 - Cancel (last subscriber gone with `cancel`, `stop --force`): same kill
   sequence, outcome `killed`; the log footer says `(killed)`. Under
   `finish`, a job whose last subscriber left keeps running (or stays

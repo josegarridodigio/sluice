@@ -11,6 +11,7 @@
 //! - [`memkill`]: telling a gate killed for lack of memory from one that failed.
 //! - [`reaper`]: companion process that kills the gate groups when the daemon dies.
 //! - [`settle`]: admission waits for the memory pressure of a killed gate to decay.
+//! - [`unit`]: every process of a job, whatever its process group; ends and measures it.
 //! - [`server`]: socket listener, protocol handling, subscribers, lifecycle.
 //!
 //! Design: `kb/sluice/design/executor.md`, `scheduler.md`, `protocol.md`,
@@ -34,6 +35,7 @@ pub mod settle;
 pub mod stall;
 pub mod store;
 pub mod telemetry;
+pub mod unit;
 
 /// Errors of the daemon crate.
 #[derive(Debug, thiserror::Error)]

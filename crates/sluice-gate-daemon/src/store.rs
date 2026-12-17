@@ -136,6 +136,28 @@ pub struct Store {
     containment: u32,
 }
 
+/// One row of `gate_stats` with its audit columns.
+fn gate_stat_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GateStat> {
+    let exact: Option<bool> = r.get(10)?;
+    let sampled: Option<i64> = r.get(11)?;
+    Ok(GateStat {
+        repo: PathBuf::from(r.get::<_, String>(0)?),
+        gate: r.get(1)?,
+        cmd_hash: r.get(2)?,
+        job_id: r.get(3)?,
+        finished_at: u(r.get(4)?),
+        outcome: r.get(5)?,
+        wall_ms: u(r.get(6)?),
+        cpu_ms: u(r.get(7)?),
+        run_delay_ms: r.get::<_, Option<i64>>(8)?.map(u),
+        demand_milli: r.get(9)?,
+        audit: exact.zip(sampled).map(|(exact, ms)| CpuAudit {
+            exact,
+            sampled_ms: u(ms),
+        }),
+    })
+}
+
 impl Store {
     /// The file has the `gate_memory` table.
     fn memory(&self) -> bool {
@@ -228,6 +250,35 @@ pub struct GateStat {
     pub run_delay_ms: Option<u64>,
     /// Demand, milli-CPUs.
     pub demand_milli: u32,
+    /// Where `cpu_ms` came from (`gate_cpu_audit`, `containment_schema` 6);
+    /// `None` for a row of a release that only measured the process group.
+    pub audit: Option<CpuAudit>,
+}
+
+/// How the CPU of a [`GateStat`] was measured (ADR-0031).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuAudit {
+    /// Read from the job's cgroup: complete. Otherwise a lower bound.
+    pub exact: bool,
+    /// The CPU the once-per-second sampling saw.
+    pub sampled_ms: u64,
+}
+
+/// A run longer than this (milliseconds)...
+const SUSPECT_WALL_MS: u64 = 5_000;
+/// ...that used less than this (milli-CPUs) was probably not measured, unless
+/// its CPU was read from its cgroup.
+const SUSPECT_DEMAND_MILLI: u32 = 150;
+
+impl GateStat {
+    /// The demand this run teaches its gate's weight: `None` when it was
+    /// probably not measured, because the work ran where a release without
+    /// the job's cgroup could not see it (issue #12). Its time still counts.
+    #[must_use]
+    pub fn taught_demand(&self) -> Option<u32> {
+        let suspect = self.wall_ms > SUSPECT_WALL_MS && self.demand_milli < SUSPECT_DEMAND_MILLI;
+        (self.audit.is_some_and(|a| a.exact) || !suspect).then_some(self.demand_milli)
+    }
 }
 
 /// The working set of one finished run (`gate_memory`, `containment_schema` 2).
@@ -1120,6 +1171,14 @@ impl Store {
             ],
         )
         .map_err(db)?;
+        if let Some(a) = s.audit.filter(|_| self.audited()) {
+            tx.execute(
+                "INSERT OR REPLACE INTO gate_cpu_audit (job_id, exact, sampled_ms) \
+                 VALUES (?1, ?2, ?3)",
+                params![s.job_id, a.exact, i(a.sampled_ms)],
+            )
+            .map_err(db)?;
+        }
         tx.execute(
             "DELETE FROM gate_stats WHERE repo = ?1 AND gate = ?2 AND cmd_hash = ?3 \
              AND rowid NOT IN (SELECT rowid FROM gate_stats WHERE repo = ?1 AND gate = ?2 \
@@ -1129,6 +1188,21 @@ impl Store {
         .map_err(db)?;
         tx.commit().map_err(db)?;
         Ok(())
+    }
+
+    /// Whether the file has `gate_cpu_audit`.
+    fn audited(&self) -> bool {
+        self.containment >= 6
+    }
+
+    /// `FROM gate_stats` with the audit columns `exact` and `sampled_ms`
+    /// (both null without a row or without the table).
+    fn stats_source(&self) -> &'static str {
+        if self.audited() {
+            "gate_stats LEFT JOIN gate_cpu_audit USING (job_id)"
+        } else {
+            "(SELECT *, NULL AS exact, NULL AS sampled_ms FROM gate_stats)"
+        }
     }
 
     /// The newest `per_key` passing runs of every key, oldest first within
@@ -1143,27 +1217,15 @@ impl Store {
         }
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT repo, gate, cmd_hash, job_id, finished_at, outcome, wall_ms, cpu_ms, \
-                 run_delay_ms, demand_milli FROM gate_stats WHERE outcome = 'pass' \
-                 ORDER BY repo, gate, cmd_hash, finished_at DESC, rowid DESC",
-            )
+                 run_delay_ms, demand_milli, exact, sampled_ms FROM {} WHERE outcome = 'pass' \
+                 ORDER BY repo, gate, cmd_hash, finished_at DESC, job_id DESC",
+                self.stats_source()
+            ))
             .map_err(db)?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok(GateStat {
-                    repo: PathBuf::from(r.get::<_, String>(0)?),
-                    gate: r.get(1)?,
-                    cmd_hash: r.get(2)?,
-                    job_id: r.get(3)?,
-                    finished_at: u(r.get(4)?),
-                    outcome: r.get(5)?,
-                    wall_ms: u(r.get(6)?),
-                    cpu_ms: u(r.get(7)?),
-                    run_delay_ms: r.get::<_, Option<i64>>(8)?.map(u),
-                    demand_milli: r.get(9)?,
-                })
-            })
+            .query_map([], gate_stat_row)
             .map_err(db)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db)?;
@@ -1198,15 +1260,19 @@ impl Store {
         }
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT demand_milli FROM gate_stats WHERE repo = ?1 AND gate = ?2 \
-                 AND outcome = 'pass' ORDER BY finished_at DESC, rowid DESC LIMIT ?3",
-            )
+            .prepare(&format!(
+                "SELECT repo, gate, cmd_hash, job_id, finished_at, outcome, wall_ms, cpu_ms, \
+                 run_delay_ms, demand_milli, exact, sampled_ms FROM {} WHERE repo = ?1 \
+                 AND gate = ?2 AND outcome = 'pass' \
+                 ORDER BY finished_at DESC, job_id DESC LIMIT ?3",
+                self.stats_source()
+            ))
             .map_err(db)?;
         let limit = i64::try_from(crate::scheduler::LEARN_WINDOW).unwrap_or(i64::MAX);
         let mut demands = stmt
-            .query_map(params![path_str(repo), gate, limit], |r| r.get::<_, u32>(0))
+            .query_map(params![path_str(repo), gate, limit], gate_stat_row)
             .map_err(db)?
+            .filter_map(|r| r.map(|s| s.taught_demand()).transpose())
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db)?;
         demands.reverse();
@@ -1222,14 +1288,24 @@ impl Store {
         if self.sched < 1 {
             return Ok(0);
         }
-        self.conn
+        let deleted = self
+            .conn
             .execute(
                 "DELETE FROM gate_stats WHERE (repo, gate, cmd_hash) IN \
                  (SELECT repo, gate, cmd_hash FROM gate_stats GROUP BY repo, gate, cmd_hash \
                   HAVING max(finished_at) < ?1)",
                 [i(unseen_since_ms)],
             )
-            .map_err(db)
+            .map_err(db)?;
+        if self.audited() {
+            self.conn
+                .execute(
+                    "DELETE FROM gate_cpu_audit WHERE job_id NOT IN (SELECT job_id FROM gate_stats)",
+                    [],
+                )
+                .map_err(db)?;
+        }
+        Ok(deleted)
     }
 
     /// Inserts the working set of one finished run and keeps the newest 20
@@ -2187,6 +2263,7 @@ mod tests {
             cpu_ms: 500,
             run_delay_ms: None,
             demand_milli: u32::try_from(n).unwrap(),
+            audit: None,
         };
         for n in 0..25 {
             s.insert_gate_stat(&stat(n, "aaaa")).unwrap();
@@ -2479,6 +2556,56 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_was_probably_not_measured_teaches_no_weight() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("sluice.db")).unwrap();
+        let stat = |n: u64, demand_milli: u32, wall_ms: u64, audit: Option<CpuAudit>| GateStat {
+            repo: "/r".into(),
+            gate: "test".into(),
+            cmd_hash: "aaaa".into(),
+            job_id: format!("j{n}"),
+            finished_at: n,
+            outcome: "pass".into(),
+            wall_ms,
+            cpu_ms: 1,
+            run_delay_ms: None,
+            demand_milli,
+            audit,
+        };
+        let exact = Some(CpuAudit {
+            exact: true,
+            sampled_ms: 7,
+        });
+        let sampled = Some(CpuAudit {
+            exact: false,
+            sampled_ms: 7,
+        });
+        for row in [
+            stat(1, 3, 60_000, None),     // an older release, pnpm 12
+            stat(2, 3, 60_000, sampled),  // no cgroup to read
+            stat(3, 3, 60_000, exact),    // an idle gate, really measured
+            stat(4, 3, 1_000, None),      // too short to tell
+            stat(5, 4_000, 60_000, None), // measured by an older release
+        ] {
+            s.insert_gate_stat(&row).unwrap();
+        }
+        let rows = s.gate_stats_recent(10).unwrap();
+        assert_eq!(
+            rows.iter().map(GateStat::taught_demand).collect::<Vec<_>>(),
+            [None, None, Some(3), Some(3), Some(4_000)]
+        );
+        assert_eq!(rows[2].audit, exact, "kept in the database");
+        // Their time still counts, and pruning takes the audit rows along.
+        assert_eq!(rows[0].wall_ms, 60_000);
+        assert_eq!(s.prune_gate_stats(100).unwrap(), 5);
+        let left: i64 = s
+            .conn
+            .query_row("SELECT count(*) FROM gate_cpu_audit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
     fn unbounded_learned_weight_is_the_p75_demand_without_a_clamp() {
         let (_d, p) = tmp();
         let s = Store::open(&p).unwrap();
@@ -2493,6 +2620,7 @@ mod tests {
             cpu_ms: 500,
             run_delay_ms: None,
             demand_milli: demand,
+            audit: None,
         };
         let repo = Path::new("/r");
         assert_eq!(s.unbounded_learned(repo, "test").unwrap(), None, "no runs");

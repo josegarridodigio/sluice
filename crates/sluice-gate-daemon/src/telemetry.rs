@@ -322,20 +322,28 @@ pub fn reclaim(leaf: &Path, pid: u32) -> std::io::Result<()> {
 /// Kills whatever is left in a job's leaf (`cgroup.kill`, Linux 5.14 and
 /// later) and every known escapee still alive outside it, identified by pid
 /// and start time through a pidfd so a reused pid is never signalled
-/// (ADR-0028). Returns how many escapees were signalled and whether the leaf
-/// was killed.
+/// (ADR-0028). `since` is when the job started: a member of the leaf that
+/// started earlier is not the job's and is left alone
+/// ([`crate::unit::kill_leaf`], ADR-0031). Returns how many escapees were
+/// signalled and whether the leaf was killed.
 #[must_use]
-pub fn kill_leftovers(proc_root: &Path, leaf: &Path, escapees: &[(u32, u64)]) -> (u32, bool) {
-    let leaf_killed = leaf.join("cgroup.kill").exists()
-        && !leaf_procs(leaf).is_empty()
-        && std::fs::write(leaf.join("cgroup.kill"), "1").is_ok();
+pub fn kill_leftovers(
+    proc_root: &Path,
+    leaf: &Path,
+    since: Option<u64>,
+    escapees: &[(u32, u64)],
+) -> (u32, bool) {
+    let leaf_killed = crate::unit::kill_leaf(proc_root, leaf, since).killed;
     let mut signalled = 0;
     // Never more than a job can have moved out, never a system root or the
     // daemon itself: a list that says otherwise is a detection error.
     if escapees.len() <= MAX_ESCAPEES {
         let own = std::process::id();
         for &(pid, start) in escapees {
-            if !is_system_root(pid) && pid != own && kill_if_same(proc_root, pid, start) {
+            if !is_system_root(pid)
+                && pid != own
+                && signal_if_same(proc_root, pid, start, nix::sys::signal::Signal::SIGKILL)
+            {
                 signalled += 1;
             }
         }
@@ -343,10 +351,18 @@ pub fn kill_leftovers(proc_root: &Path, leaf: &Path, escapees: &[(u32, u64)]) ->
     (signalled, leaf_killed)
 }
 
-/// SIGKILL to `pid` when it is still the process that started at `start`:
-/// the pidfd pins the process, then its start time is checked.
-fn kill_if_same(proc_root: &Path, pid: u32, start: u64) -> bool {
+/// Sends `signal` to `pid` when it is still the process that started at
+/// `start`: the pidfd pins the process, then its start time is checked.
+pub(crate) fn signal_if_same(
+    proc_root: &Path,
+    pid: u32,
+    start: u64,
+    signal: nix::sys::signal::Signal,
+) -> bool {
     use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+    let Some(signal) = Signal::from_named_raw(signal as i32) else {
+        return false;
+    };
     let Some(raw) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
         return false;
     };
@@ -357,7 +373,7 @@ fn kill_if_same(proc_root: &Path, pid: u32, start: u64) -> bool {
         .ok()
         .and_then(|s| crate::sampler::parse_proc_entry(pid, &s))
         .is_some_and(|e| e.start == start);
-    same && pidfd_send_signal(&fd, Signal::KILL).is_ok()
+    same && pidfd_send_signal(&fd, signal).is_ok()
 }
 
 /// The cgroup whose pressure stands for the user's desktop: `session.slice`
@@ -791,11 +807,11 @@ mod tests {
         // Start times that would match nothing anyway; the guard returns
         // before any pidfd is opened for these.
         assert_eq!(
-            kill_leftovers(dir.path(), &leaf, &[(0, 0), (1, 0), (me, 0)]),
+            kill_leftovers(dir.path(), &leaf, None, &[(0, 0), (1, 0), (me, 0)]),
             (0, false)
         );
         let many: Vec<(u32, u64)> = (100..100 + 65).map(|p| (p, 0)).collect();
-        assert_eq!(kill_leftovers(dir.path(), &leaf, &many), (0, false));
+        assert_eq!(kill_leftovers(dir.path(), &leaf, None, &many), (0, false));
     }
 
     #[test]
@@ -940,11 +956,11 @@ mod tests {
             &format!("{me}/stat"),
             &format!("{me} (t) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0\n"),
         );
-        assert_eq!(kill_leftovers(root, &leaf, &[(me, 999)]), (0, false));
+        assert_eq!(kill_leftovers(root, &leaf, None, &[(me, 999)]), (0, false));
         // A leaf with processes and a cgroup.kill file gets "1".
         write(&leaf, "cgroup.procs", "4242\n");
         write(&leaf, "cgroup.kill", "");
-        assert_eq!(kill_leftovers(root, &leaf, &[]), (0, true));
+        assert_eq!(kill_leftovers(root, &leaf, None, &[]), (0, true));
         assert_eq!(
             std::fs::read_to_string(leaf.join("cgroup.kill")).unwrap(),
             "1"

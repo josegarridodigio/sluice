@@ -354,6 +354,23 @@ more processes than a job can have moved out; ignoring this reading (nothing mov
 recorded or killed)` and acts on nothing. On 0.11.x or 0.12.0, set `reclaim_escaped = false` and
 restart the daemon when it is idle (`sluice daemon stop`; it drops queued jobs).
 
+#### "still held the output after the command ended"
+
+The gate's command ended, but a process it started kept its output open: a server left
+running, or the tests of another package after the first one failed. The job does not wait
+for it for long: 5 s when the command failed or the process is idle, 30 s at most while it
+is working, never past the gate's `timeout`. Then the process gets SIGTERM and, 2 s later,
+SIGKILL; the result is the command's, and the warning names the process. When it says `was still working` and that work matters,
+make the command wait for it (`wait` in a shell script). To keep a server running after the
+gate, start it outside Sluice.
+
+#### The log says a job's cgroup "holds processes that cannot be the job's"
+
+When a job ends, Sluice kills its cgroup only if every process in it started after the job
+and none is the daemon or one of its ancestors. Otherwise it kills the job's processes one
+by one, leaves the others alone and logs this error with their pids. It should never happen;
+please report it with the surrounding lines of `daemon.log`.
+
 #### Jobs wait while the desktop is under memory pressure
 
 The `memory:` line of `sluice status` ends with `desktop memory pressure X% some /

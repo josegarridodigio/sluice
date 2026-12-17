@@ -277,6 +277,28 @@ pub fn group_members<S: std::hash::BuildHasher>(
     members_of(&scan_processes(proc_root), pgids)
 }
 
+/// `root` and every process that descends from it in `table`, whatever
+/// process group or session each is in.
+#[must_use]
+pub fn descendants(table: &[ProcEntry], root: u32) -> Vec<u32> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for p in table {
+        children.entry(p.ppid).or_default().push(p.pid);
+    }
+    let mut out = vec![root];
+    let mut seen = HashSet::from([root]);
+    let mut at = 0;
+    while let Some(&pid) = out.get(at) {
+        at += 1;
+        for &child in children.get(&pid).map_or(&[][..], Vec::as_slice) {
+            if seen.insert(child) {
+                out.push(child);
+            }
+        }
+    }
+    out
+}
+
 /// The tasks of `pid` with their `schedstat`; `None` for a task whose
 /// `schedstat` is missing (kernels without `CONFIG_SCHED_INFO`).
 pub fn read_tasks(proc_root: &Path, pid: u32) -> Vec<TaskReading> {
@@ -323,13 +345,22 @@ pub fn leader_ticks(proc_root: &Path, pid: u32) -> Option<u64> {
 /// Measured demand of one finished job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Demand {
-    /// CPU time, milliseconds (the larger of the sampled tasks and the
-    /// leader's cumulative ticks; both are lower bounds).
+    /// CPU time of the whole job, milliseconds: what its cgroup leaf counted
+    /// (everything that ever ran in it) plus what was sampled outside it.
+    /// Without a leaf, the larger of the sampled tasks and the leader's
+    /// cumulative ticks, both lower bounds.
     pub cpu_ms: u64,
     /// Run-queue wait, milliseconds; `None` without `schedstat`.
     pub run_delay_ms: Option<u64>,
-    /// `(cpu + delay) / wall`, in milli-CPUs.
+    /// `(cpu + delay) / wall` until the leader ended, in milli-CPUs.
     pub demand_milli: u32,
+    /// The wall time `demand_milli` is over: the leader's, without the wait
+    /// for its output.
+    pub wall_ms: u64,
+    /// The sampled CPU alone, milliseconds, to audit `cpu_ms`.
+    pub sampled_ms: u64,
+    /// `cpu_ms` comes from the leaf: complete, not a lower bound.
+    pub exact: bool,
 }
 
 /// Per-job accumulator of the task sampler (ADR-0011 section 4).
@@ -337,8 +368,19 @@ pub struct Demand {
 pub struct JobUsage {
     tasks: HashMap<(u32, u64), (u64, u64)>,
     cpu_ns: u64,
+    /// CPU of the job's tasks while they were outside its leaf.
+    outside_ns: u64,
     delay_ns: u64,
     leader_ticks: u64,
+    leader_seen: bool,
+    /// `usage_usec` of the job's leaf at its last reading.
+    leaf_us: Option<u64>,
+    /// `(cpu_ns, outside_ns, delay_ns)` at the last tick that saw the leader
+    /// alive: what runs on after it is not what the gate needs.
+    at_exit: Option<(u64, u64, u64)>,
+    /// When the leader ended: the leaf's CPU then (microseconds) and the
+    /// leader's wall time (milliseconds).
+    sealed: Option<(Option<u64>, u64)>,
     schedstat: bool,
     observed: u32,
     /// CPU `some avg10` below 10 when the job started (fallback check).
@@ -354,23 +396,70 @@ pub struct JobUsage {
 }
 
 impl JobUsage {
-    /// Adds one tick's samples (`(tid, start, schedstat)`) of every task of
-    /// the job's group, and the leader's cumulative ticks.
-    pub fn update(&mut self, tasks: &[TaskReading], leader: Option<u64>) {
+    /// Adds one tick's samples (`(tid, start, schedstat)`) of the job's
+    /// tasks, `outside` those that left its leaf, and the leader's cumulative
+    /// ticks. A task that started before the job (`born`, ticks) is counted
+    /// from its first sample on: what it did before is not the job's.
+    pub fn update(
+        &mut self,
+        tasks: &[TaskReading],
+        outside: &[TaskReading],
+        leader: Option<u64>,
+        born: Option<u64>,
+    ) {
         self.observed += 1;
-        for &(tid, start, sched) in tasks {
+        // Read at every tick until the leader is gone.
+        if leader.is_none() && self.leader_seen {
+            self.at_exit
+                .get_or_insert((self.cpu_ns, self.outside_ns, self.delay_ns));
+        }
+        self.leader_seen |= leader.is_some();
+        let inside = tasks.iter().map(|t| (t, false));
+        for (&(tid, start, sched), left) in inside.chain(outside.iter().map(|t| (t, true))) {
             let Some((cpu, delay)) = sched else { continue };
             self.schedstat = true;
+            let first = if born.is_some_and(|b| start < b) {
+                (cpu, delay)
+            } else {
+                (0, 0)
+            };
             let prev = self
                 .tasks
                 .insert((tid, start), (cpu, delay))
-                .unwrap_or((0, 0));
-            self.cpu_ns += cpu.saturating_sub(prev.0);
+                .unwrap_or(first);
+            let used = cpu.saturating_sub(prev.0);
+            if left {
+                self.outside_ns += used;
+            } else {
+                self.cpu_ns += used;
+            }
             self.delay_ns += delay.saturating_sub(prev.1);
         }
         if let Some(t) = leader {
             self.leader_ticks = self.leader_ticks.max(t);
         }
+    }
+
+    /// Records the CPU the job's leaf has counted so far, microseconds.
+    pub fn observe_leaf_cpu(&mut self, us: Option<u64>) {
+        self.leaf_us = self.leaf_us.max(us);
+    }
+
+    /// The leader ended after `wall_ms`, with `leaf_us` counted by the leaf:
+    /// demand is measured up to here, so that CPU and time cover the same
+    /// span and the wait for the output counts in neither.
+    pub fn seal(&mut self, leaf_us: Option<u64>, wall_ms: u64) {
+        self.observe_leaf_cpu(leaf_us);
+        self.sealed = Some((leaf_us, wall_ms));
+    }
+
+    /// CPU of the job, milliseconds: what was sampled (inside and outside
+    /// the leaf, nanoseconds) and what the leaf counted.
+    fn cpu_ms(&self, cpu_ns: u64, outside_ns: u64, leaf_us: Option<u64>) -> u64 {
+        (cpu_ns / 1_000_000)
+            .max(self.leader_ticks * 1000 / USER_HZ)
+            .max(leaf_us.unwrap_or(0) / 1000)
+            + outside_ns / 1_000_000
     }
 
     /// Adds one tick's memory reading (ADR-0019): the last value and the
@@ -404,11 +493,12 @@ impl JobUsage {
         if self.observed == 0 || wall_ms == 0 {
             return None;
         }
-        let cpu_ms = (self.cpu_ns / 1_000_000).max(self.leader_ticks * 1000 / USER_HZ);
+        let cpu_ms = self.cpu_ms(self.cpu_ns, self.outside_ns, self.leaf_us);
         Some((cpu_ms + self.delay_ns / 1_000_000) as f64 / wall_ms as f64)
     }
 
-    /// The demand of the finished job over `wall_ms`. `None` when the job
+    /// The demand of the finished job over `wall_ms`, or over the leader's
+    /// wall time once [`JobUsage::seal`]ed. `None` when the job
     /// was never sampled (shorter than a tick), or when only the CPU
     /// fallback is available and the machine was not calm at both ends
     /// (`calm_at_end`), because CPU over wall falls under contention.
@@ -416,16 +506,27 @@ impl JobUsage {
         if self.observed == 0 || wall_ms == 0 {
             return None;
         }
-        let cpu_ms = (self.cpu_ns / 1_000_000).max(self.leader_ticks * 1000 / USER_HZ);
+        let (leaf_us, wall_ms) = self
+            .sealed
+            .filter(|s| s.1 > 0)
+            .unwrap_or((self.leaf_us, wall_ms));
         let delay_ms = self.schedstat.then_some(self.delay_ns / 1_000_000);
         if delay_ms.is_none() && !(self.calm_at_start && calm_at_end) {
             return None;
         }
-        let milli = (cpu_ms + delay_ms.unwrap_or(0)).saturating_mul(1000) / wall_ms;
+        let (cpu_ns, outside_ns, waited_ns) =
+            self.at_exit
+                .unwrap_or((self.cpu_ns, self.outside_ns, self.delay_ns));
+        let used = self.cpu_ms(cpu_ns, outside_ns, leaf_us)
+            + delay_ms.map_or(0, |_| waited_ns / 1_000_000);
+        let milli = used.saturating_mul(1000) / wall_ms;
         Some(Demand {
-            cpu_ms,
+            cpu_ms: self.cpu_ms(self.cpu_ns, self.outside_ns, self.leaf_us),
             run_delay_ms: delay_ms,
             demand_milli: u32::try_from(milli).unwrap_or(u32::MAX),
+            wall_ms,
+            sampled_ms: (self.cpu_ns + self.outside_ns) / 1_000_000,
+            exact: leaf_us.is_some(),
         })
     }
 }
@@ -618,16 +719,18 @@ mod tests {
     fn job_usage_accumulates_deltas_and_survives_tid_reuse() {
         let mut u = JobUsage::default();
         assert_eq!(u.finish(1_000, true), None, "never sampled");
-        u.update(&[(1, 10, Some((1_000_000_000, 0)))], Some(0));
+        u.update(&[(1, 10, Some((1_000_000_000, 0)))], &[], Some(0), None);
         u.update(
             &[
                 (1, 10, Some((3_000_000_000, 1_000_000_000))),
                 (2, 11, Some((1_000_000_000, 0))),
             ],
+            &[],
             Some(50),
+            None,
         );
         // tid 1 reused by a new thread (new start time): counted from zero.
-        u.update(&[(1, 99, Some((500_000_000, 0)))], None);
+        u.update(&[(1, 99, Some((500_000_000, 0)))], &[], Some(50), None);
         // 3 + 1 + 0.5 s CPU, 1 s delay over 2 s wall: 2.75 CPUs.
         let d = u.finish(2_000, false).unwrap();
         assert_eq!(d.cpu_ms, 4_500);
@@ -662,7 +765,7 @@ mod tests {
     #[test]
     fn without_schedstat_cpu_over_wall_needs_calm_at_both_ends() {
         let mut u = JobUsage::default();
-        u.update(&[(1, 10, None)], Some(300)); // 3 s of leader ticks
+        u.update(&[(1, 10, None)], &[], Some(300), None); // 3 s of leader ticks
         assert_eq!(u.finish(1_000, true), None, "not calm at the start");
         u.calm_at_start = true;
         assert_eq!(u.finish(1_000, false), None, "not calm at the end");
@@ -670,5 +773,82 @@ mod tests {
         assert_eq!(d.cpu_ms, 3_000);
         assert_eq!(d.run_delay_ms, None);
         assert_eq!(d.demand_milli, 3_000);
+    }
+
+    /// Issue #12: what the sampling cannot see, the job's cgroup counts.
+    #[test]
+    fn the_leaf_counts_what_the_sampling_missed() {
+        let mut u = JobUsage::default();
+        u.update(&[(1, 10, Some((15_000_000, 0)))], &[], Some(1), Some(10));
+        u.observe_leaf_cpu(Some(5_900_000));
+        // The leader ended after 6 s; its output was held 30 s more.
+        u.seal(Some(6_000_000), 6_000);
+        u.observe_leaf_cpu(Some(6_500_000));
+        let d = u.finish(36_000, true).unwrap();
+        assert_eq!(d.cpu_ms, 6_500, "the whole job");
+        assert_eq!(d.demand_milli, 1_000, "until the leader ended");
+        assert_eq!((d.wall_ms, d.sampled_ms, d.exact), (6_000, 15, true));
+    }
+
+    /// What is left working after the command ended is the job's CPU, but not
+    /// what its gate needs while it runs.
+    #[test]
+    fn work_after_the_leader_ended_does_not_raise_the_demand() {
+        let s = 1_000_000_000;
+        for leaf in [Some(6_000_000), None] {
+            let mut u = JobUsage::default();
+            u.update(&[(1, 10, Some((6 * s, 0)))], &[], Some(1), Some(10));
+            for n in 1..=5 {
+                u.update(&[(2, 20, Some((6 * n * s, n * s)))], &[], None, Some(10));
+            }
+            u.seal(leaf, 6_000);
+            u.observe_leaf_cpu(leaf.map(|_| 36_000_000));
+            let d = u.finish(11_000, true).unwrap();
+            assert_eq!((d.demand_milli, d.cpu_ms), (1_000, 36_000), "{leaf:?}");
+        }
+    }
+
+    #[test]
+    fn a_task_counts_from_when_it_joined_and_apart_while_outside_the_leaf() {
+        let mut u = JobUsage::default();
+        let s = 1_000_000_000;
+        // Task 7 ran long before the job (started at 100); task 8 is the
+        // job's and lives outside its leaf.
+        u.update(
+            &[(7, 50, Some((9 * s, 9 * s)))],
+            &[(8, 120, Some((s, 0)))],
+            None,
+            Some(100),
+        );
+        u.update(
+            &[(7, 50, Some((10 * s, 9 * s)))],
+            &[(8, 120, Some((2 * s, 0)))],
+            None,
+            Some(100),
+        );
+        // Moved back: from here on the leaf counts it.
+        u.update(&[(8, 120, Some((3 * s, 0)))], &[], None, Some(100));
+        u.observe_leaf_cpu(Some(4_000_000));
+        let d = u.finish(6_000, true).unwrap();
+        assert_eq!(d.cpu_ms, 6_000, "4 s in the leaf and 2 s outside");
+        assert_eq!(d.run_delay_ms, Some(0));
+    }
+
+    #[test]
+    fn descendants_ignore_groups_and_sessions() {
+        let p = |pid, ppid, pgrp| ProcEntry {
+            pid,
+            ppid,
+            pgrp,
+            start: 0,
+        };
+        let table = [
+            p(1, 0, 1),
+            p(10, 1, 10),
+            p(11, 10, 11),
+            p(12, 11, 12),
+            p(20, 1, 20),
+        ];
+        assert_eq!(descendants(&table, 10), [10, 11, 12]);
     }
 }

@@ -610,6 +610,9 @@ fn memory_kill_headline(label: &str, secs: f64, job_id: &str) -> String {
 
 /// Maps the daemon's outcome to the exit code (and the few lines worth printing).
 fn report(job: &Job, job_id: &str, outcome: &Outcome, signo: i32) -> ExitCode {
+    if let Some(text) = &outcome.leftover {
+        eprintln!("sluice: warning: exec '{}': {text}", job.label);
+    }
     match outcome.status {
         OutcomeStatus::Pass | OutcomeStatus::Cached => ExitCode::SUCCESS,
         OutcomeStatus::Fail => match (outcome.signal, outcome.exit_code) {

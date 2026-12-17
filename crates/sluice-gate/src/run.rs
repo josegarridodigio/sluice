@@ -726,6 +726,9 @@ fn report_outcome(
         OutcomeStatus::Timeout => Finish::Timeout,
         OutcomeStatus::Killed => Finish::Killed,
     };
+    if let Some(text) = &outcome.leftover {
+        eprintln!("sluice: warning: {}: {text}", ctx.gate_name);
+    }
     report(
         ctx,
         &Report {
