@@ -837,10 +837,10 @@ fn a_job_that_leaves_its_process_group_is_measured_and_ended() {
     let config = format!(
         r#"
 [gates.burn]
-cmd = "setsid -w timeout 2 sh -c 'while :; do :; done'; true"
+cmd = "setsid timeout 2 sh -c 'while :; do :; done'; true"
 
 [gates.hold]
-cmd = "setsid sh -c 'trap \"\" TERM; exec sleep {quiet}' </dev/null >/dev/null 2>&1 & exec setsid -w sleep {held}"
+cmd = "setsid sh -c 'trap \"\" TERM; exec sleep {quiet}' </dev/null >/dev/null 2>&1 & setsid sleep {held}; true"
 timeout = "1s"
 
 [gates.leave]

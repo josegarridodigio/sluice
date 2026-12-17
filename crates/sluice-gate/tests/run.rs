@@ -683,7 +683,7 @@ fn an_in_process_run_does_not_wait_for_what_its_command_left_behind() {
     let sb = Sandbox::new(
         r#"
 [gates.hold]
-cmd = "setsid -w sleep 45.25"
+cmd = "setsid sleep 45.25; true"
 timeout = "1s"
 
 [gates.leave]

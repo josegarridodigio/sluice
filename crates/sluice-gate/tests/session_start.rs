@@ -205,6 +205,7 @@ fn without_an_env_file_the_context_is_still_printed() {
         .current_dir(&sb.repo)
         .env_clear()
         .envs(sb.env())
+        .env("SLUICE_TEST_SESSION_WATCHDOG_MS", "5000")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     let mut child = cmd.spawn().unwrap();

@@ -647,7 +647,7 @@ mod tests {
             "GIT_SSH_COMMAND".into(),
             // In a session of its own: killing git's group misses it.
             format!(
-                "setsid -w sh -c 'echo $$ > {}; exec sleep 600' #",
+                "setsid sh -c 'echo $$ > {}; exec sleep 600'; true #",
                 pid_file.display()
             ),
         );

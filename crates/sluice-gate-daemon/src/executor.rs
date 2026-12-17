@@ -1315,7 +1315,7 @@ mod tests {
     async fn a_timeout_ends_a_process_that_left_the_group() {
         let dir = tempfile::tempdir().unwrap();
         let m = marker(1);
-        let mut s = spec(dir.path(), &format!("setsid -w sleep {m}"));
+        let mut s = spec(dir.path(), &format!("setsid sleep {m}; true"));
         s.timeout = Duration::from_millis(500);
         let t = Instant::now();
         let done = spawn(s).await.unwrap().wait().await;
@@ -1331,7 +1331,7 @@ mod tests {
     async fn a_process_that_left_the_group_and_ignores_sigterm_is_killed_after_the_grace() {
         let dir = tempfile::tempdir().unwrap();
         let m = marker(2);
-        let cmd = format!("setsid -w sh -c 'trap \"\" TERM; exec sleep {m}'");
+        let cmd = format!("setsid sh -c 'trap \"\" TERM; exec sleep {m}'; true");
         let running = spawn(spec(dir.path(), &cmd)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         running.cancel();
