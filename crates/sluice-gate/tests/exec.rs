@@ -878,7 +878,7 @@ fn an_in_process_timeout_ends_what_left_the_group() {
     let sb = sandbox(2, "");
     let pidf = sb.root.path().join("bg.pid");
     let script = format!(
-        "setsid -w sh -c 'echo $$ > {}; exec sleep 30' >/dev/null 2>&1; true",
+        "setsid sh -c 'echo $$ > {}; exec sleep 30' >/dev/null 2>&1; true",
         pidf.display()
     );
     let child = StdCommand::new(Sandbox::binary())

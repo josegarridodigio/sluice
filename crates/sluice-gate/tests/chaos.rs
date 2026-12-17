@@ -465,7 +465,7 @@ fn a_sigkilled_daemon_takes_along_what_left_the_process_group() {
     let sb = forking_gate("318.2");
     fs::write(
         sb.repo.join(".sluice.toml"),
-        "version = 1\n[gates.long]\ncmd = \"setsid -w sleep 318.21; true\"\n",
+        "version = 1\n[gates.long]\ncmd = \"setsid sleep 318.21; true\"\n",
     )
     .unwrap();
     let client = spawn_run(&sb, "long", None);

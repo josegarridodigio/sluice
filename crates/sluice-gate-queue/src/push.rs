@@ -768,7 +768,8 @@ mod tests {
     async fn a_push_that_times_out_takes_what_left_its_group_along() {
         let dir = tempfile::tempdir().unwrap();
         let git = Git::new(&sluice_gate_core::config::process_env());
-        let script = "echo from the hook; setsid -w sh -c 'echo $$ > hook.pid; exec sleep 317.25'";
+        let script =
+            "echo from the hook; setsid sh -c 'echo $$ > hook.pid; exec sleep 317.25'; true";
         let args = ["-c".to_owned(), script.to_owned()];
         let push = spawn(Some(Path::new("/bin/sh")), &git, dir.path(), &args).unwrap();
         let start = std::time::Instant::now();
