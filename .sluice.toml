@@ -17,7 +17,7 @@ timeout = "2m"
 hooks = ["pre-commit"]
 key_inputs = ["rustc --version"]
 key_env = ["RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_BUILD_TARGET"]
-paths = ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "plugin/**"]
+paths = ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "clippy.toml", "plugin/**"]
 
 [gates.clippy]
 cmd = "cargo clippy --workspace --all-targets -- -D warnings"
@@ -26,7 +26,7 @@ timeout = "15m"
 hooks = ["pre-commit"]
 key_inputs = ["rustc --version"]
 key_env = ["RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_BUILD_TARGET"]
-paths = ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "plugin/**"]
+paths = ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "clippy.toml", "plugin/**"]
 
 [gates.test]
 cmd = "cargo test --workspace"
@@ -35,4 +35,4 @@ timeout = "30m"
 hooks = ["pre-push"]
 key_inputs = ["rustc --version"]
 key_env = ["RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_BUILD_TARGET"]
-paths = ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "plugin/**"]
+paths = ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "clippy.toml", "plugin/**"]
