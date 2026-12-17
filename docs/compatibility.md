@@ -40,7 +40,7 @@ status`, `client.log` and `daemon.log` lines, and the wording of errors.
 | Daemon features | `welcome.features` | `["exec", "queue-only", "queue"]` (0.2.0: `["queue"]`; later releases add `queue-trust-config` and `queue-pr-landing`) |
 | Status JSON | `schema` | 1 |
 | Queue status JSON | `schema` | 1 |
-| Database | tables `schema`, `queue_schema` and `sched_schema` | 1, 1 and 1 (`containment_schema` is 2 from 0.6.0, 3 from 0.8.0, 4 from 0.9.0, 5 from 0.11.0 and 6 after 0.12.2; older binaries ignore it) |
+| Database | tables `schema`, `queue_schema` and `sched_schema` | 1, 1 and 1 (`containment_schema` is 2 from 0.6.0, 3 from 0.8.0, 4 from 0.9.0, 5 from 0.11.0 and 6 from 0.13.0; older binaries ignore it) |
 | Exit codes, CLI flags, MCP tools | none | n/a |
 | Plugin | `plugin.json` `version`, follows the release | |
 
@@ -162,7 +162,7 @@ binaries reject a `.sluice.toml` or a user config that has them (fixture
 unchanged. The daemon's own environment is now an allowlist: a daemon started by hand
 re-executes itself once with `SLUICE_DAEMON_REEXEC` set; nothing on the wire changes.
 
-The release after 0.12.2 adds no configuration key. The database gains `gate_cpu_audit`
+0.13.0 adds no configuration key. The database gains `gate_cpu_audit`
 (`containment_schema` 6), a table older binaries never read (ADR-0031). The `outcome` of a
 job gains the optional `leftover`, which older clients ignore.
 
